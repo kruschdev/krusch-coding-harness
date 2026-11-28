@@ -13,6 +13,7 @@
   <img src="https://img.shields.io/badge/tests-118%20passed-brightgreen.svg?style=flat-square" alt="Tests">
   <img src="https://img.shields.io/badge/golden%20DAG-100%2F100-brightgreen.svg?style=flat-square" alt="Golden DAG 100/100">
   <a href="https://hol.org/guard/extension-studio?extension=mcp.krusch"><img src="https://img.shields.io/badge/HOL_Guard-Catalog_Listed-0B0F17?style=flat-square&logo=shield&logoColor=00F5D4" alt="HOL Guard Catalog"></a>
+  <a href="https://huggingface.co/spaces/harness-hub/harness-lens"><img src="https://img.shields.io/badge/HF_Harness_Lens-Listed-ffcc00?style=flat-square&logo=huggingface&logoColor=060913" alt="Hugging Face Harness Lens"></a>
   <a href="https://addonaudit.com/addon/dev-krusch-krusch-coding-harness/"><img src="https://addonaudit.com/badges/dev-krusch-krusch-coding-harness.svg" alt="AddonAudit"></a>
 </p>
 
