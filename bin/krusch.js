@@ -612,7 +612,10 @@ program
       await migrate();
       await KruschStateManager.recoverInFlightApplies();
       await KruschStateManager.pruneExpiredLeases();
-    } catch (_) {}
+    } catch (err) {
+      console.error(chalk.red(`\n✗ Bridge startup failed during DB migration/recovery: ${err?.message || err}\n`));
+      process.exit(1);
+    }
     startBridgeServer({ port: parseInt(options.port, 10), host: options.host });
   });
 
