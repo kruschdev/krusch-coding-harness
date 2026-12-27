@@ -1,13 +1,45 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { DatabaseSync } from 'node:sqlite';
 import { KruschStateManager, canonicalizePaths } from '../brain/state-manager.js';
 import { KruschContextClient } from '../brain/context-client.js';
 import { KruschTestRunner } from '../verify/test-runner.js';
 import { KruschVerificationContract } from '../verify/contract.js';
 import { KruschApprovalPolicy } from '../approvals/policy.js';
 import { COMPACT_CONTEXT_TOOL_DEF } from '../workflow/context-manager.js';
+
+const sqliteBrickUrl = new URL('../../../../lib/sqlite.js', import.meta.url);
+const sqliteBrickSpec = '@krusch/toolkit/sqlite';
+
+let openSqliteDb = null;
+
+if (fs.existsSync(sqliteBrickUrl)) {
+  try {
+    ({ openSqliteDb } = await import(sqliteBrickUrl.href));
+  } catch {
+    openSqliteDb = null;
+  }
+}
+
+if (!openSqliteDb) {
+  try {
+    ({ openSqliteDb } = await import(sqliteBrickSpec));
+  } catch {
+    const { DatabaseSync } = await import('node:sqlite');
+    openSqliteDb = (dbPath, opts = {}) => {
+      const readOnly = Boolean(opts.readOnly);
+      const busyTimeout = Number.isFinite(opts.busyTimeout) && opts.busyTimeout >= 0
+        ? Math.trunc(opts.busyTimeout)
+        : 1000;
+      const db = new DatabaseSync(dbPath, readOnly ? { readOnly: true } : undefined);
+      db.exec(`PRAGMA busy_timeout = ${busyTimeout};`);
+      return {
+        db,
+        close: () => db.close()
+      };
+    };
+  }
+}
 
 function isHiddenTestsPath(relPath = '') {
   return /(?:^|\/)\.hidden_tests(?:\/|$)/i.test(String(relPath).replace(/\\/g, '/'));
@@ -23,7 +55,9 @@ function sanitizeSampleRow(row) {
       const clean = v.toWellFormed().replace(/\0/g, '');
       out[k] = clean.length > 240 ? `${clean.slice(0, 240).toWellFormed()}...[truncated]` : clean;
     } else if (typeof v === 'bigint') {
-      out[k] = v.toString();
+      out[k] = v >= BigInt(Number.MIN_SAFE_INTEGER) && v <= BigInt(Number.MAX_SAFE_INTEGER)
+        ? Number(v)
+        : v.toString();
     } else {
       out[k] = v;
     }
@@ -48,28 +82,47 @@ function inspectBinaryOrSqliteFile(fullPath, relPath, byteSize) {
 
   const sqliteMagic = 'SQLite format 3\0';
   if (probeBuf.length >= 16 && probeBuf.subarray(0, 16).toString('latin1') === sqliteMagic) {
-    let db = null;
+    let sqliteHandle = null;
     try {
-      db = new DatabaseSync(fullPath, { readOnly: true, timeout: 1000 });
+      sqliteHandle = openSqliteDb(fullPath, { readOnly: true, busyTimeout: 1000 });
+      const db = sqliteHandle.db;
       db.exec('PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;');
       const objects = db
         .prepare(
-          "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'view', 'index', 'trigger') AND name NOT LIKE 'sqlite_%' ORDER BY type, name"
+          "SELECT type, name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name LIMIT 25"
         )
         .all();
       const tables = [];
+      const MAX_COUNT_SCAN = 100000;
       for (const obj of objects) {
-        if (obj.type !== 'table') continue;
         if (tables.length >= 25) break;
         const safeIdent = `"${String(obj.name).replace(/"/g, '""')}"`;
-        const rowCount = Number(db.prepare(`SELECT COUNT(*) AS c FROM ${safeIdent}`).get()?.c || 0);
-        const sampleRows = db.prepare(`SELECT * FROM ${safeIdent} LIMIT 5`).all().map(sanitizeSampleRow);
-        tables.push({
-          table: obj.name,
-          ddl: typeof obj.sql === 'string' ? obj.sql.toWellFormed().replace(/\0/g, '').slice(0, 1200).toWellFormed() : null,
-          rowCount,
-          sampleRows
-        });
+        try {
+          const countStmt = db.prepare(
+            `SELECT COUNT(*) AS c FROM (SELECT 1 FROM ${safeIdent} LIMIT ${MAX_COUNT_SCAN + 1})`
+          );
+          countStmt.setReadBigInts(true);
+          const rawCount = countStmt.get()?.c ?? 0n;
+          const rowCountTruncated = rawCount > BigInt(MAX_COUNT_SCAN);
+          const rowCount = rowCountTruncated ? MAX_COUNT_SCAN : Number(rawCount);
+
+          const sampleStmt = db.prepare(`SELECT * FROM ${safeIdent} LIMIT 5`);
+          sampleStmt.setReadBigInts(true);
+          const sampleRows = sampleStmt.all().map(sanitizeSampleRow);
+          tables.push({
+            table: obj.name,
+            ddl: typeof obj.sql === 'string' ? obj.sql.toWellFormed().replace(/\0/g, '').slice(0, 1200).toWellFormed() : null,
+            rowCount,
+            ...(rowCountTruncated ? { rowCountTruncated: true } : {}),
+            sampleRows
+          });
+        } catch (tableErr) {
+          tables.push({
+            table: obj.name,
+            ddl: typeof obj.sql === 'string' ? obj.sql.toWellFormed().replace(/\0/g, '').slice(0, 1200).toWellFormed() : null,
+            error: `Table could not be introspected: ${tableErr.message}`
+          });
+        }
       }
       return {
         path: relPath,
@@ -88,9 +141,9 @@ function inspectBinaryOrSqliteFile(fullPath, relPath, byteSize) {
         error: `Binary SQLite file could not be introspected: ${err.message}`
       };
     } finally {
-      if (db) {
+      if (sqliteHandle) {
         try {
-          db.close();
+          sqliteHandle.close();
         } catch (_ignore) {}
       }
     }
@@ -447,6 +500,9 @@ export class KruschTools {
       if (typeof newString !== 'string') {
         return { error: 'Invalid newString: must be a string.' };
       }
+      if (newString.includes('\0')) {
+        return { error: 'Invalid newString: binary null bytes detected in replacement text.' };
+      }
 
       const { projectPath, filePath } = canonicalizePaths(this.projectPath, args.path);
       if (isHiddenTestsPath(filePath)) {
@@ -454,7 +510,7 @@ export class KruschTools {
       }
       const fullPath = path.resolve(projectPath, filePath);
       const diskExists = fs.existsSync(fullPath) && !fs.statSync(fullPath).isDirectory();
-      const originalContent = diskExists ? fs.readFileSync(fullPath, 'utf-8') : '';
+      const originalContent = diskExists ? fs.readFileSync(fullPath, 'utf-8') : null;
 
       let baseContent = originalContent;
       try {
@@ -467,10 +523,10 @@ export class KruschTools {
         // Fallback to disk content
       }
 
-      if (!baseContent && !diskExists) {
+      if (baseContent === null && !diskExists) {
         return { error: `File not found: ${args.path}` };
       }
-      if (!baseContent.includes(oldString)) {
+      if (!String(baseContent ?? '').includes(oldString)) {
         return {
           error: `oldString not found in ${filePath}. Read the target lines with read_file first and pass the exact text (without line number prefixes).`
         };
@@ -512,7 +568,7 @@ export class KruschTools {
       const fullPath = path.resolve(projectPath, filePath);
       const originalContent = (fs.existsSync(fullPath) && !fs.statSync(fullPath).isDirectory())
         ? fs.readFileSync(fullPath, 'utf-8')
-        : '';
+        : null;
       const stagedRow = await KruschStateManager.stageDiff(this.taskId, {
         filePath: args.path,
         projectPath: this.projectPath,

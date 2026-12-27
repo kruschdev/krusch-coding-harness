@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { KruschStateManager, canonicalizePaths } from '../brain/state-manager.js';
+import { withTransaction } from '../brain/pool.js';
 import { KruschContextClient } from '../brain/context-client.js';
 import { KruschCascadeRouter } from '../router/cascade.js';
 import { ModelRegistry } from '../models/registry.js';
@@ -11,7 +12,7 @@ import { KruschFailureClassifier, RSI_ACTION_TYPES } from './modular-rsi.js';
 import { KruschApprovalPolicy } from '../approvals/policy.js';
 import { evaluateTruncationGuard, evaluateVerifyOnStop } from '../approvals/policy-floor.js';
 import { KruschFSM, HARNESS_PHASES } from './fsm.js';
-import { CONTEXT_MODES, ModelDrivenContextManager } from './context-manager.js';
+import { CONTEXT_MODES, ModelDrivenContextManager, sliceWellFormedUtf16 } from './context-manager.js';
 import {
   VERIFICATION_FEEDBACK_MODES,
   formatFirstMismatchFeedback,
@@ -46,19 +47,6 @@ Phase Objective: Human-in-the-loop inspection and disk commit.
     default:
       return `[ACTIVE HARNESS PHASE: ${phase}]`;
   }
-}
-
-function sliceWellFormedUtf16(str, maxChars) {
-  const s = String(str ?? '');
-  if (s.length <= maxChars) return s;
-  let end = Math.max(0, maxChars);
-  if (end > 0) {
-    const lastCode = s.charCodeAt(end - 1);
-    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
-      end -= 1;
-    }
-  }
-  return s.slice(0, end);
 }
 
 /**
@@ -140,8 +128,8 @@ export function computeVerifiedProgressBal(input = {}) {
     criteriaTotal,
     Math.trunc(toFiniteNonNegativeNumber(safeInput.criteriaPassed, 0))
   );
-  const strictPassed = Boolean(safeInput.strictPassed);
-  const smokePassed = Boolean(safeInput.smokePassed);
+  const strictPassed = safeInput.strictPassed === true;
+  const smokePassed = safeInput.smokePassed === true;
 
   let verifiedDepth = 0;
   if (criteriaTotal > 0) {
@@ -276,7 +264,17 @@ function validateCheckpointStagedDiffs(projectPath, rawSnapshots, verifyOriginal
     if (PROTECTED_EVAL_SEGMENT_RE.test(rawFilePath)) {
       throw new Error(`INVALID_CHECKPOINT_SNAPSHOT: Protected evaluation path '${rawFilePath}' cannot be staged.`);
     }
-    const canonical = canonicalizePaths(canonicalRoot, rawFilePath);
+    let canonical;
+    try {
+      canonical = canonicalizePaths(canonicalRoot, rawFilePath);
+    } catch (canonErr) {
+      if (canonErr && /traverses outside project root|symbolic links/i.test(String(canonErr.message || ''))) {
+        throw new Error(
+          `INVALID_CHECKPOINT_SNAPSHOT: Resolved path '${rawFilePath}' traverses a symbolic link or protected directory (${canonErr.message}).`
+        );
+      }
+      throw canonErr;
+    }
     const fullDiskPath = path.resolve(canonical.projectPath, canonical.filePath);
     const relFromRoot = path.relative(canonical.projectPath, fullDiskPath);
     if (
@@ -356,6 +354,9 @@ function validateCheckpointStagedDiffs(projectPath, rawSnapshots, verifyOriginal
       }
       if (lstat && lstat.isSymbolicLink()) {
         throw new Error(`CHECKPOINT_WORKSPACE_DRIFT: Target '${canonical.filePath}' is a symbolic link.`);
+      }
+      if (normalizedOrigSha === null && resolvedOriginalContent === '' && !lstat) {
+        resolvedOriginalContent = null;
       }
       const expectedSha =
         normalizedOrigSha ||
@@ -584,18 +585,14 @@ export class KruschStateMachine {
       });
     }
 
+    const supersededParentEntries = [];
     if (spliceContinuation && typeof spliceContinuation.parentTaskId === 'string' && spliceContinuation.parentTaskId.trim()) {
       const parentId = spliceContinuation.parentTaskId.trim();
       if (parentId !== task.id) {
-        try {
-          await KruschStateManager.rejectStagedDiff(
-            parentId,
-            null,
-            'Superseded by SPLICE bounded-option continuation'
-          );
-        } catch (_ignoreMissingParent) {
-          // Parent task may already be committed, aborted, or created in another DB session
-        }
+        supersededParentEntries.push({
+          parentId,
+          reason: 'Superseded by SPLICE bounded-option continuation'
+        });
       }
     }
     if (resumeCheckpoint) {
@@ -608,14 +605,11 @@ export class KruschStateMachine {
       }
       for (const pid of parentIds) {
         if (pid === task.id) continue;
-        try {
-          await KruschStateManager.rejectStagedDiff(
-            pid,
-            null,
-            'Superseded by NetHack+ phase-boundary checkpoint resume'
-          );
-        } catch (_ignoreMissingSource) {
-          // Source task may already be committed, aborted, or created in another DB session
+        if (!supersededParentEntries.some((entry) => entry.parentId === pid)) {
+          supersededParentEntries.push({
+            parentId: pid,
+            reason: 'Superseded by NetHack+ phase-boundary checkpoint resume'
+          });
         }
       }
     }
@@ -633,12 +627,25 @@ export class KruschStateMachine {
     let taskAbortedAndReleased = false;
     const abortTaskAndReleaseLeases = async (reason) => {
       if (taskAbortedAndReleased) return;
-      taskAbortedAndReleased = true;
       const safeReason = String(reason || 'Task aborted');
-      await KruschStateManager.rejectStagedDiff(task.id, null, safeReason).catch(() => {});
       if (fsm.currentPhase !== HARNESS_PHASES.ABORTED) {
-        await fsm.transitionTo(HARNESS_PHASES.ABORTED, { reason: safeReason }).catch(() => {});
+        let alreadyAborted = false;
+        try {
+          await KruschStateManager.rejectStagedDiff(task.id, null, safeReason);
+        } catch (rejectErr) {
+          const msg = String(rejectErr?.message || '');
+          if (/INVALID_TASK_STATE|already.*ABORTED|terminal phase.*ABORTED/i.test(msg)) {
+            alreadyAborted = true;
+            fsm.currentPhase = HARNESS_PHASES.ABORTED;
+          } else {
+            throw rejectErr;
+          }
+        }
+        if (!alreadyAborted) {
+          await fsm.transitionTo(HARNESS_PHASES.ABORTED, { reason: safeReason });
+        }
       }
+      taskAbortedAndReleased = true;
     };
 
     const resolvedContextMode =
@@ -692,21 +699,66 @@ export class KruschStateMachine {
       if (fsm.currentPhase === HARNESS_PHASES.INIT) {
         await fsm.transitionTo(HARNESS_PHASES.PLAN);
       }
+      const needsAtomicTransfer =
+        supersededParentEntries.length > 0 ||
+        (resumeCheckpoint &&
+          (resumeCheckpoint.toPhase === HARNESS_PHASES.IMPLEMENT ||
+            resumeCheckpoint.toPhase === HARNESS_PHASES.VERIFY) &&
+          validatedCheckpointDiffs.length > 0);
+      if (needsAtomicTransfer) {
+        const pendingConflictEvents = [];
+        try {
+          await withTransaction(async (client) => {
+            for (const entry of supersededParentEntries) {
+              await client.query(
+                `UPDATE krusch_staged_diffs SET status = 'REJECTED' WHERE task_id = $1 AND status = 'PENDING'`,
+                [entry.parentId]
+              );
+              const parentExists = await client.query(
+                `SELECT id FROM krusch_tasks WHERE id = $1`,
+                [entry.parentId]
+              );
+              if (parentExists.rows.length > 0) {
+                await client.query(
+                  `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
+                   VALUES ($1, NULL, 'operator_reject_diff', $2, NOW())`,
+                  [entry.parentId, JSON.stringify({ diffId: null, reason: entry.reason })]
+                );
+              }
+            }
+            if (
+              resumeCheckpoint &&
+              (resumeCheckpoint.toPhase === HARNESS_PHASES.IMPLEMENT ||
+                resumeCheckpoint.toPhase === HARNESS_PHASES.VERIFY)
+            ) {
+              for (const snap of validatedCheckpointDiffs) {
+                await KruschStateManager.stageDiff(task.id, {
+                  filePath: snap.filePath,
+                  originalContent: snap.originalContent,
+                  stagedContent: snap.stagedContent,
+                  diffPatch: snap.diffPatch,
+                  projectPath,
+                  client
+                });
+              }
+            }
+          });
+        } catch (err) {
+          if (err?.leaseConflictEvent) {
+            pendingConflictEvents.push(err.leaseConflictEvent);
+          }
+          for (const ev of pendingConflictEvents) {
+            await KruschStateManager.recordEvent(ev.taskId, null, 'lease_conflict', ev.payload);
+          }
+          throw err;
+        }
+      }
       if (spliceContinuation && spliceContinuation.startPhase === HARNESS_PHASES.IMPLEMENT && fsm.currentPhase === HARNESS_PHASES.PLAN) {
         await fsm.transitionTo(HARNESS_PHASES.IMPLEMENT);
       } else if (resumeCheckpoint) {
         if (resumeCheckpoint.toPhase === HARNESS_PHASES.IMPLEMENT || resumeCheckpoint.toPhase === HARNESS_PHASES.VERIFY) {
           if (fsm.currentPhase === HARNESS_PHASES.PLAN) {
             await fsm.transitionTo(HARNESS_PHASES.IMPLEMENT);
-          }
-          for (const snap of validatedCheckpointDiffs) {
-            await KruschStateManager.stageDiff(task.id, {
-              filePath: snap.filePath,
-              originalContent: snap.originalContent,
-              stagedContent: snap.stagedContent,
-              diffPatch: snap.diffPatch,
-              projectPath
-            });
           }
           if (resumeCheckpoint.toPhase === HARNESS_PHASES.VERIFY && validatedCheckpointDiffs.length > 0 && fsm.currentPhase === HARNESS_PHASES.IMPLEMENT) {
             await fsm.transitionTo(HARNESS_PHASES.VERIFY);
@@ -1141,14 +1193,8 @@ Operating Workflow Rules:
         lastNonDeferredToolMsgIdx = messages.length - 1;
       }
 
-      if (contextManager && lastNonDeferredToolMsgIdx >= 0) {
-        const tailHint = contextManager.formatTailContextHint(messages, dynamicSystemPrompt.length);
-        if (tailHint) {
-          messages[lastNonDeferredToolMsgIdx].content = `${messages[lastNonDeferredToolMsgIdx].content}\n\n${tailHint}`;
-        }
-      }
-
       // Execute deferred compact_context calls after all sibling tool outputs for this turn are attached
+      const deferredCallIds = new Set(deferredCompactions.map((dc) => dc.id));
       for (const dc of deferredCompactions) {
         const compactResult = contextManager
           ? contextManager.applyCompaction(messages, dc.args, { inFlightAssistantTail: false })
@@ -1169,6 +1215,18 @@ Operating Workflow Rules:
             tool_call_id: dc.id,
             content: JSON.stringify(compactResult)
           };
+        }
+      }
+
+      if (contextManager && lastNonDeferredToolMsgIdx >= 0) {
+        const targetHintIdx = messages.findLastIndex(
+          (m) => m.role === 'tool' && !deferredCallIds.has(m.tool_call_id)
+        );
+        if (targetHintIdx >= 0) {
+          const tailHint = contextManager.formatTailContextHint(messages, dynamicSystemPrompt.length);
+          if (tailHint) {
+            messages[targetHintIdx].content = `${messages[targetHintIdx].content}\n\n${tailHint}`;
+          }
         }
       }
 
@@ -1249,7 +1307,7 @@ Operating Workflow Rules:
           pushedUserReply = true;
         } else if (ranCommandThisTurn && (anyFailedRunThisTurn || (latestMatchingAuthRun && !latestMatchingAuthRun.passed))) {
           verifyFailureRevisits++;
-          if (verifyFailureRevisits >= maxPhaseRevisits) {
+          if (verifyFailureRevisits > maxPhaseRevisits) {
             const abortReason = `Exceeded maximum verification retry budget (${maxPhaseRevisits} revisits). Aborting task to prevent oscillation.`;
             console.error(`[krusch:fsm] ${abortReason}`);
             await abortTaskAndReleaseLeases(abortReason);

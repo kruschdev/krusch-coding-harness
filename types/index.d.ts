@@ -181,6 +181,7 @@ export class KruschStateManager {
       stagedContent: string;
       diffPatch?: string | null;
       projectPath?: string | null;
+      client?: any;
     }
   ): Promise<StagedDiffRecord>;
 
@@ -278,11 +279,11 @@ export class KruschStateManager {
     metadata?: Record<string, any>
   ): Promise<{ from: HarnessPhase; to: HarnessPhase; task: TaskRecord }>;
 
-  static abortTask(taskId: string, reason?: string): Promise<{ task: TaskRecord; reason: string }>;
+  static abortTask(taskId: string, reason?: string): Promise<{ taskId: string; status: 'ABORTED'; reason: string }>;
 
-  static retryTask(taskId: string, options?: { fromPhase?: HarnessPhase; reason?: string }): Promise<{ task: TaskRecord; transitionedFrom: HarnessPhase }>;
+  static retryTask(taskId: string, fromPhase?: HarnessPhase, reason?: string): Promise<{ taskId: string; status: HarnessPhase; reason: string }>;
 
-  static rejectStagedDiff(taskId: string, diffId?: number | null, reason?: string): Promise<{ rejectedCount: number; diffs: StagedDiffRecord[] }>;
+  static rejectStagedDiff(taskId: string, diffId?: number | null, reason?: string): Promise<{ taskId: string; diffId: number | null; status: 'REJECTED'; reason: string }>;
 }
 
 export interface RouteResult {
@@ -446,7 +447,7 @@ export const KruschModularRSI: typeof KruschFailureClassifier;
 
 export class KruschTestRunner {
   static detectTestCommand(projectPath?: string): string | null;
-  static parseErrors(stdout?: string, stderr?: string): any[];
+  static parseErrors(stdout?: string, stderr?: string, options?: { maxErrors?: number }): any[];
   static runCommand(command: string, cwd?: string, options?: any): Promise<{
     command: string;
     exitCode: number;
@@ -549,6 +550,14 @@ export interface ApplyJournalRecord {
 export class KruschVerificationContract {
   static loadContract(projectPath?: string): any | null;
   static checkPathContracts(contract: any, stagedDiffs?: any[]): { valid: boolean; error?: string };
+  static checkStrictCommand(
+    command: string,
+    options?: {
+      allowedCommand?: string;
+      verificationCommand?: string;
+      strictCommandOnly?: boolean;
+    }
+  ): { allowed: boolean; reason: string };
   static runInStagedTree(projectPath: string, stagedDiffs: any[], options?: any): Promise<{
     command: string;
     exitCode: number;
@@ -621,16 +630,14 @@ export function planHarnessDisjointWaves(params?: {
 };
 
 export class KruschSandbox {
-  static isBwrapAvailable(): boolean;
-  static validateCapability(command: string): { allowed: boolean; reason?: string };
-  static computeReplayToken(params: { command: string; env?: Record<string, string | undefined>; stagedTreePath: string; stagedDiffs?: any[] }): string;
-  static runInSandbox(params: {
+  static validateCapability(command: string, options?: Record<string, any>): { allowed: boolean; reason?: string };
+  static computeReplayToken(command: string, fileManifest: any[], envSnapshot: Record<string, any>): string;
+  static run(params: {
     command: string;
     cwd: string;
-    env?: Record<string, string | undefined>;
-    timeoutMs?: number;
-    maxBufferBytes?: number;
+    stagedDir?: string;
     stagedDiffs?: any[];
+    options?: Record<string, any>;
   }): Promise<SandboxExecutionResult>;
 }
 

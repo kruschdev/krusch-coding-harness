@@ -316,7 +316,7 @@ test('NetHack+ phase-boundary checkpointing + PAE selector + anti-Goodhart BAL s
       toolCalls: [{ id: 'p5', name: 'run_command', args: { command: 'node --test calc.test.mjs' } }]
     });
 
-    const smPrime = new KruschStateMachine({ autoApprove: true, useMock: true, mockAdapter: mockPrime, maxPhaseRevisits: 1 });
+    const smPrime = new KruschStateMachine({ autoApprove: true, useMock: true, mockAdapter: mockPrime, maxPhaseRevisits: 0 });
     const primeRun = await smPrime.runTask({
       goal: 'Fix add(a, b) to return a + b',
       projectPath: tmpDir,

@@ -47,6 +47,30 @@ export const COMPACT_CONTEXT_TOOL_DEF = Object.freeze({
   }
 });
 
+export function sliceWellFormedUtf16(str, maxChars) {
+  const s = String(str ?? '');
+  if (s.length <= maxChars) return s;
+  let end = Math.max(0, maxChars);
+  if (end > 0) {
+    const lastCode = s.charCodeAt(end - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return s.slice(0, end);
+}
+
+function parseStrictOptionalInt(val, name, minVal = 0) {
+  if (val === undefined) return { provided: false, value: null };
+  if (typeof val !== 'number' || !Number.isInteger(val) || val < minVal) {
+    return {
+      provided: true,
+      error: `${name} must be an integer >= ${minVal} (received ${JSON.stringify(val)}).`
+    };
+  }
+  return { provided: true, value: val };
+}
+
 export function estimateTokens(value) {
   const str = typeof value === 'string' ? value : JSON.stringify(value ?? '');
   return Math.ceil(str.length / 4);
@@ -194,13 +218,6 @@ export class ModelDrivenContextManager {
   }
 
   /**
-   * Backwards-compatible alias for inspecting context status.
-   */
-  formatContextPromptSection(messages = [], systemPromptChars = 0) {
-    return this.formatTailContextHint(messages, systemPromptChars) || this.getStaticSystemInstruction();
-  }
-
-  /**
    * Prepare history for a model turn. Lets the model own compaction unless total tokens
    * breach the hard OOM safety net (`hardFallbackRatio * tokenBudget`).
    */
@@ -269,31 +286,105 @@ export class ModelDrivenContextManager {
       };
     }
 
-    const requestedStart = Number.isInteger(Number(args.startBlock)) ? Number(args.startBlock) : 1;
-    const requestedEnd = Number.isInteger(Number(args.endBlock)) ? Number(args.endBlock) : maxCompactableBlock;
-    const startBlock = Math.max(1, Math.min(requestedStart, maxCompactableBlock));
-    const endBlock = Math.max(startBlock, Math.min(requestedEnd, maxCompactableBlock));
+    const startParsed = parseStrictOptionalInt(args.startBlock, 'startBlock', 0);
+    if (startParsed.error) {
+      return {
+        compacted: false,
+        error: 'INVALID_RANGE',
+        reason: startParsed.error,
+        currentEstimatedTokens: estimateMessagesTokens(messages)
+      };
+    }
+    const endParsed = parseStrictOptionalInt(args.endBlock, 'endBlock', 1);
+    if (endParsed.error) {
+      return {
+        compacted: false,
+        error: 'INVALID_RANGE',
+        reason: endParsed.error,
+        currentEstimatedTokens: estimateMessagesTokens(messages)
+      };
+    }
+
+    const rawStartBlock = startParsed.provided ? startParsed.value : 1;
+    const endBlock = endParsed.provided ? endParsed.value : maxCompactableBlock;
+    // Block 0 is the original goal and is always clamped away (protected); reject out-of-range or reversed bounds.
+    const startBlock = rawStartBlock === 0 ? 1 : rawStartBlock;
+    if (
+      startBlock < 1 ||
+      startBlock > maxCompactableBlock ||
+      endBlock < 1 ||
+      endBlock > maxCompactableBlock ||
+      startBlock > endBlock
+    ) {
+      return {
+        compacted: false,
+        error: 'INVALID_RANGE',
+        reason: `Requested block range ${rawStartBlock}..${endBlock} is outside compactable bounds 1..${maxCompactableBlock}.`,
+        currentEstimatedTokens: estimateMessagesTokens(messages)
+      };
+    }
 
     const tokensBefore = estimateMessagesTokens(messages);
     const rangeStartIdx = blocks[startBlock].startIdx;
     const rangeEndIdx = blocks[endBlock].endIdx;
 
     if (mode === 'prune_tool_outputs') {
-      const cap = Math.max(120, Number.isInteger(Number(args.maxToolChars)) ? Number(args.maxToolChars) : 300);
+      const capParsed = parseStrictOptionalInt(args.maxToolChars, 'maxToolChars', 1);
+      if (capParsed.error) {
+        return {
+          compacted: false,
+          error: 'INVALID_MAX_TOOL_CHARS',
+          reason: capParsed.error,
+          currentEstimatedTokens: tokensBefore
+        };
+      }
+      const cap = Math.max(120, capParsed.provided ? capParsed.value : 300);
+      const candidate = messages.slice();
       let prunedCount = 0;
       for (let i = rangeStartIdx; i <= rangeEndIdx; i++) {
-        const msg = messages[i];
+        const msg = candidate[i];
         if (msg?.role === 'tool' && typeof msg.content === 'string' && msg.content.length > cap) {
-          const omitted = msg.content.length - cap;
-          messages[i] = {
-            ...msg,
-            content: `${msg.content.slice(0, cap)}\n...[model-pruned ${omitted} chars via compact_context]`
-          };
-          prunedCount++;
+          const head = sliceWellFormedUtf16(msg.content, cap);
+          const omitted = msg.content.length - head.length;
+          const prunedContent = `${head}\n...[model-pruned ${omitted} chars via compact_context]`;
+          if (prunedContent.length < msg.content.length) {
+            candidate[i] = {
+              ...msg,
+              content: prunedContent
+            };
+            prunedCount++;
+          }
         }
       }
-      const tokensAfter = estimateMessagesTokens(messages);
-      const saved = Math.max(0, tokensBefore - tokensAfter);
+      const tokensAfter = estimateMessagesTokens(candidate);
+      if (prunedCount === 0) {
+        return {
+          compacted: false,
+          mode,
+          startBlock,
+          endBlock,
+          prunedToolMessages: 0,
+          estimatedTokensSaved: 0,
+          currentEstimatedTokens: tokensBefore,
+          budgetPct: Math.round((tokensBefore / this.tokenBudget) * 100)
+        };
+      }
+      if (tokensAfter >= tokensBefore) {
+        return {
+          compacted: false,
+          error: 'NO_TOKEN_SAVINGS',
+          mode,
+          startBlock,
+          endBlock,
+          prunedToolMessages: 0,
+          estimatedTokensSaved: 0,
+          currentEstimatedTokens: tokensBefore,
+          reason: `Pruning would not reduce context tokens (${tokensBefore} -> ${tokensAfter}).`,
+          budgetPct: Math.round((tokensBefore / this.tokenBudget) * 100)
+        };
+      }
+      messages.splice(0, messages.length, ...candidate);
+      const saved = tokensBefore - tokensAfter;
       this.modelCompactions++;
       this.tokensSavedEst += saved;
       const summaryEvent = {
@@ -309,7 +400,7 @@ export class ModelDrivenContextManager {
       };
       this.events.push(summaryEvent);
       return {
-        compacted: prunedCount > 0,
+        compacted: true,
         mode,
         startBlock,
         endBlock,
@@ -346,10 +437,24 @@ export class ModelDrivenContextManager {
       ];
 
       const rebuilt = normalizeRoleAlternation([...prefix, ...summaryBlock, ...suffix]);
+      const tokensAfter = estimateMessagesTokens(rebuilt);
+      if (tokensAfter >= tokensBefore) {
+        return {
+          compacted: false,
+          error: 'NO_TOKEN_SAVINGS',
+          mode,
+          startBlock,
+          endBlock,
+          messagesRemoved: 0,
+          estimatedTokensSaved: 0,
+          currentEstimatedTokens: tokensBefore,
+          reason: `summarize_range would not reduce context tokens (${tokensBefore} -> ${tokensAfter}).`,
+          budgetPct: Math.round((tokensBefore / this.tokenBudget) * 100)
+        };
+      }
       messages.splice(0, messages.length, ...rebuilt);
 
-      const tokensAfter = estimateMessagesTokens(messages);
-      const saved = Math.max(0, tokensBefore - tokensAfter);
+      const saved = tokensBefore - tokensAfter;
       this.modelCompactions++;
       this.tokensSavedEst += saved;
       this.events.push({
@@ -396,10 +501,24 @@ export class ModelDrivenContextManager {
     ];
 
     const rebuilt = normalizeRoleAlternation([...prefix, ...dropMarker, ...suffix]);
+    const tokensAfter = estimateMessagesTokens(rebuilt);
+    if (tokensAfter >= tokensBefore) {
+      return {
+        compacted: false,
+        error: 'NO_TOKEN_SAVINGS',
+        mode,
+        startBlock,
+        endBlock,
+        messagesRemoved: 0,
+        estimatedTokensSaved: 0,
+        currentEstimatedTokens: tokensBefore,
+        reason: `drop_messages would not reduce context tokens (${tokensBefore} -> ${tokensAfter}).`,
+        budgetPct: Math.round((tokensBefore / this.tokenBudget) * 100)
+      };
+    }
     messages.splice(0, messages.length, ...rebuilt);
 
-    const tokensAfter = estimateMessagesTokens(messages);
-    const saved = Math.max(0, tokensBefore - tokensAfter);
+    const saved = tokensBefore - tokensAfter;
     this.modelCompactions++;
     this.tokensSavedEst += saved;
     this.events.push({

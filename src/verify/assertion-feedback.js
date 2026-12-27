@@ -9,7 +9,7 @@ export const VERIFICATION_FEEDBACK_MODES = Object.freeze({
 });
 
 function containsHiddenTestsSegment(relPath = '') {
-  return /(?:^|\/)\.hidden_tests(?:\/|$)/.test(String(relPath).replace(/\\/g, '/'));
+  return /(?:^|\/)\.hidden_tests(?:\/|$)/i.test(String(relPath).replace(/\\/g, '/'));
 }
 
 function isWithinCanonicalWorkspace(projectPath, targetDiskPath) {
@@ -175,6 +175,7 @@ export function formatFirstMismatchFeedback(
       ? extractBoundedLineWindow(testRel, first.testLine, { projectPath, stagedDiffs, radius: 3 })
       : null;
 
+  const safeRawFile = first.file && !containsHiddenTestsSegment(first.file) ? first.file : null;
   const normalizedFirst = {
     type: first.type || 'AssertionError',
     subtest: first.subtest || null,
@@ -183,8 +184,8 @@ export function formatFirstMismatchFeedback(
     operator: first.operator || null,
     expected: first.expected ?? null,
     actual: first.actual ?? null,
-    file: sourceRel || testRel || first.file || null,
-    line: (sourceRel ? sourceLine : testRel ? first.testLine : first.line) ?? null,
+    file: sourceRel || testRel || safeRawFile || null,
+    line: (sourceRel ? sourceLine : testRel ? first.testLine : safeRawFile ? first.line : null) ?? null,
     message: first.message || 'Verification mismatch'
   };
 

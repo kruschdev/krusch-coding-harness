@@ -200,23 +200,48 @@ export function canonicalizePaths(projectPath, filePath) {
       absoluteFilePath = fs.realpathSync(absoluteFilePath);
     }
   } else {
-    const parentDir = path.dirname(absoluteFilePath);
-    if (fs.existsSync(parentDir)) {
+    let probe = absoluteFilePath;
+    const missingSegments = [];
+    let symlinkHops = 0;
+    const MAX_SYMLINK_HOPS = 40;
+    while (!fs.existsSync(probe)) {
+      const lstat = fs.lstatSync(probe, { throwIfNoEntry: false });
+      if (lstat && lstat.isSymbolicLink()) {
+        if (symlinkHops >= MAX_SYMLINK_HOPS) {
+          throw new Error(`Invalid path: too many levels of symbolic links while resolving '${filePath}'`);
+        }
+        symlinkHops += 1;
+        const linkTarget = fs.readlinkSync(probe);
+        probe = path.resolve(path.dirname(probe), linkTarget);
+        continue;
+      }
+      const parent = path.dirname(probe);
+      if (parent === probe) break;
+      missingSegments.unshift(path.basename(probe));
+      probe = parent;
+    }
+    if (fs.existsSync(probe)) {
+      let canonicalAncestor = probe;
       try {
-        const canonicalParent = fs.realpathSync.native(parentDir);
-        absoluteFilePath = path.join(canonicalParent, path.basename(absoluteFilePath));
+        canonicalAncestor = fs.realpathSync.native(probe);
       } catch (realpathErr) {
         if (realpathErr && realpathErr.code !== 'ENOENT') {
           try {
-            const fallbackParent = fs.realpathSync(parentDir);
-            absoluteFilePath = path.join(fallbackParent, path.basename(absoluteFilePath));
+            canonicalAncestor = fs.realpathSync(probe);
           } catch (fallbackErr) {
             if (fallbackErr && fallbackErr.code !== 'ENOENT') {
-              console.warn(`[KruschStateManager] Failed to canonicalize parent directory ${parentDir}: ${fallbackErr.message}`);
+              console.warn(`[KruschStateManager] Failed to canonicalize ancestor directory ${probe}: ${fallbackErr.message}`);
             }
           }
         }
       }
+      absoluteFilePath = missingSegments.length > 0
+        ? path.join(canonicalAncestor, ...missingSegments)
+        : canonicalAncestor;
+    } else if (missingSegments.length > 0) {
+      absoluteFilePath = path.join(probe, ...missingSegments);
+    } else {
+      absoluteFilePath = probe;
     }
   }
 
@@ -261,6 +286,9 @@ function sanitizePgValue(val) {
     for (const [k, v] of Object.entries(val)) {
       const safeKey = k.toWellFormed().replace(/\0/g, '');
       if (safeKey === '__proto__' || safeKey === 'constructor' || safeKey === 'prototype') continue;
+      if (Object.hasOwn(out, safeKey)) {
+        throw new Error(`JSONB_KEY_COLLISION: Normalized key '${safeKey}' collides with an existing property.`);
+      }
       out[safeKey] = sanitizePgValue(v);
     }
     return out;
@@ -274,6 +302,8 @@ function sanitizePgJsonb(val) {
 }
 
 export class KruschStateManager {
+  static canonicalizePaths = canonicalizePaths;
+
   /**
    * Create a new task in PostgreSQL with resolved verification_command.
    */
@@ -407,7 +437,29 @@ export class KruschStateManager {
    * Stage a file diff into PostgreSQL before disk mutation.
    * Enforces single-writer file lease per (project_path, file_path) with lease TTL.
    */
-  static async stageDiff(taskId, { filePath, originalContent, stagedContent, diffPatch, projectPath = null }) {
+  static async stageDiff(taskId, { filePath, originalContent, stagedContent, diffPatch, projectPath = null, client = null }) {
+    if (!client) {
+      let conflictEvent = null;
+      try {
+        return await withTransaction(async (txClient) =>
+          KruschStateManager.stageDiff(taskId, {
+            filePath,
+            originalContent,
+            stagedContent,
+            diffPatch,
+            projectPath,
+            client: txClient
+          })
+        );
+      } catch (err) {
+        conflictEvent = err?.leaseConflictEvent || null;
+        if (conflictEvent) {
+          await KruschStateManager.recordEvent(conflictEvent.taskId, null, 'lease_conflict', conflictEvent.payload);
+        }
+        throw err;
+      }
+    }
+    const runQuery = client.query.bind(client);
     const hash = crypto.createHash('sha256').update(stagedContent).digest('hex');
     const originalHash = (originalContent !== null && originalContent !== undefined && originalContent !== '')
       ? crypto.createHash('sha256').update(originalContent).digest('hex')
@@ -415,7 +467,7 @@ export class KruschStateManager {
 
     let targetProjectPath = projectPath;
     if (!targetProjectPath) {
-      const taskRes = await query('SELECT project_path FROM krusch_tasks WHERE id = $1', [taskId]);
+      const taskRes = await runQuery('SELECT project_path FROM krusch_tasks WHERE id = $1', [taskId]);
       targetProjectPath = taskRes.rows[0]?.project_path || process.cwd();
     }
 
@@ -428,8 +480,8 @@ export class KruschStateManager {
     const ttlIntervalSql = `${ttlMinutes} minutes`;
 
     // Check for existing active diff lease on this file in this project (PENDING, APPLYING, or APPLIED)
-    const existingRes = await query(
-      `SELECT id, task_id, status, lease_expires_at FROM krusch_staged_diffs WHERE project_path = $1 AND file_path = $2 AND status IN ('PENDING', 'APPLYING', 'APPLIED')`,
+    const existingRes = await runQuery(
+      `SELECT id, task_id, status, lease_expires_at FROM krusch_staged_diffs WHERE project_path = $1 AND file_path = $2 AND status IN ('PENDING', 'APPLYING', 'APPLIED') FOR UPDATE`,
       [targetProjectPath, canonicalFilePath]
     );
 
@@ -451,28 +503,40 @@ export class KruschStateManager {
           WHERE id = $7
           RETURNING *;
         `;
-        const res = await query(updateSql, [originalContent, stagedContent, diffPatch, hash, originalHash, ttlIntervalSql, existing.id]);
+        const res = await runQuery(updateSql, [originalContent, stagedContent, diffPatch, hash, originalHash, ttlIntervalSql, existing.id]);
         return res.rows[0];
       } else if (isExpired) {
         // Lease has expired; break/prune the stale lease and claim for new task
-        await query(`UPDATE krusch_staged_diffs SET status = 'REJECTED' WHERE id = $1`, [existing.id]);
-        await KruschStateManager.recordEvent(existing.task_id, null, 'lease_expired', {
-          filePath: canonicalFilePath,
-          previousTaskId: existing.task_id,
-          claimedByTaskId: taskId,
-          reason: `Lease expired after ${ttlMinutes} minutes.`
-        });
+        await runQuery(`UPDATE krusch_staged_diffs SET status = 'REJECTED' WHERE id = $1`, [existing.id]);
+        await runQuery(
+          `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
+           VALUES ($1, NULL, 'lease_expired', $2, NOW())`,
+          [
+            existing.task_id,
+            sanitizePgJsonb({
+              filePath: canonicalFilePath,
+              previousTaskId: existing.task_id,
+              claimedByTaskId: taskId,
+              reason: `Lease expired after ${ttlMinutes} minutes.`
+            })
+          ]
+        );
       } else {
-        // Different task holds an active, unexpired lease
-        await KruschStateManager.recordEvent(taskId, null, 'lease_conflict', {
-          filePath: canonicalFilePath,
-          conflictTaskId: existing.task_id,
-          status: existing.status,
-          expiresAt: existing.lease_expires_at
-        });
-        throw new Error(
+        // Different task holds an active, unexpired lease.
+        // Attach event metadata so callers persist lease_conflict AFTER transaction rollback.
+        const conflictErr = new Error(
           `CONCURRENCY_LEASE_CONFLICT: File '${canonicalFilePath}' is currently held under ${existing.status} lease by task '${existing.task_id}'. Cannot stage concurrent modification.`
         );
+        conflictErr.leaseConflictEvent = {
+          taskId,
+          payload: {
+            filePath: canonicalFilePath,
+            conflictTaskId: existing.task_id,
+            status: existing.status,
+            expiresAt: existing.lease_expires_at
+          }
+        };
+        throw conflictErr;
       }
     }
 
@@ -483,25 +547,42 @@ export class KruschStateManager {
       VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', $7, $8, NOW() + $9::interval, NOW())
       RETURNING *;
     `;
-    const res = await query(sql, [taskId, targetProjectPath, canonicalFilePath, originalContent, stagedContent, diffPatch, hash, originalHash, ttlIntervalSql]);
+    const res = await runQuery(sql, [taskId, targetProjectPath, canonicalFilePath, originalContent, stagedContent, diffPatch, hash, originalHash, ttlIntervalSql]);
 
     // Store blobs into krusch_blobs for content-addressing & deduplication
+    let savepointActive = false;
     try {
-      await query(
+      if (client) {
+        await runQuery('SAVEPOINT krusch_blobs_sp');
+        savepointActive = true;
+      }
+      await runQuery(
         `INSERT INTO krusch_blobs (sha256, content, byte_size, created_at)
          VALUES ($1, $2, $3, NOW())
          ON CONFLICT (sha256) DO NOTHING`,
         [hash, stagedContent, Buffer.byteLength(stagedContent, 'utf-8')]
       );
       if (originalHash && originalContent) {
-        await query(
+        await runQuery(
           `INSERT INTO krusch_blobs (sha256, content, byte_size, created_at)
            VALUES ($1, $2, $3, NOW())
            ON CONFLICT (sha256) DO NOTHING`,
           [originalHash, originalContent, Buffer.byteLength(originalContent, 'utf-8')]
         );
       }
+      if (savepointActive) {
+        await runQuery('RELEASE SAVEPOINT krusch_blobs_sp');
+        savepointActive = false;
+      }
     } catch (blobErr) {
+      if (savepointActive) {
+        try {
+          await runQuery('ROLLBACK TO SAVEPOINT krusch_blobs_sp');
+          await runQuery('RELEASE SAVEPOINT krusch_blobs_sp');
+        } catch (_spErr) {
+          // Ignore savepoint rollback failure if transaction is already aborted
+        }
+      }
       console.warn(`[KruschStateManager] Non-fatal blob deduplication store warning: ${blobErr.message}`);
     }
 
@@ -1738,7 +1819,7 @@ export class KruschStateManager {
       WHERE id = $3
       RETURNING *;
     `;
-    const updateRes = await client.query(updateSql, [targetPhase, JSON.stringify(updatedMetadata), task.id]);
+    const updateRes = await client.query(updateSql, [targetPhase, sanitizePgJsonb(updatedMetadata), task.id]);
 
     // Update staged diffs status upon terminal transitions
     if (targetPhase === 'COMMITTED') {
@@ -1757,7 +1838,7 @@ export class KruschStateManager {
     await client.query(`
       INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
       VALUES ($1, NULL, 'fsm_phase_transition', $2, NOW())
-    `, [task.id, JSON.stringify({ from: currentPhase, to: targetPhase, metadata })]);
+    `, [task.id, sanitizePgJsonb({ from: currentPhase, to: targetPhase, metadata })]);
 
     return {
       from: currentPhase,
@@ -1810,13 +1891,13 @@ export class KruschStateManager {
       // Transition task to ABORTED
       await client.query(
         `UPDATE krusch_tasks SET phase = 'ABORTED', metadata = metadata || $1::jsonb, updated_at = NOW() WHERE id = $2`,
-        [JSON.stringify({ abortReason: reason, abortedBy: 'operator', abortedAt: new Date().toISOString() }), taskId]
+        [sanitizePgJsonb({ abortReason: reason, abortedBy: 'operator', abortedAt: new Date().toISOString() }), taskId]
       );
 
       await client.query(
         `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
          VALUES ($1, $2, $3, $4, NOW())`,
-        [taskId, null, 'operator_abort', JSON.stringify({ previousPhase: task.phase, reason })]
+        [taskId, null, 'operator_abort', sanitizePgJsonb({ previousPhase: task.phase, reason })]
       );
     });
 
@@ -1845,13 +1926,13 @@ export class KruschStateManager {
         `UPDATE krusch_tasks
          SET phase = $1, phase_revisits = 0, metadata = metadata || $2::jsonb, updated_at = NOW()
          WHERE id = $3`,
-        [fromPhase, JSON.stringify({ retryReason: reason, retriedBy: 'operator', retriedAt: new Date().toISOString() }), taskId]
+        [fromPhase, sanitizePgJsonb({ retryReason: reason, retriedBy: 'operator', retriedAt: new Date().toISOString() }), taskId]
       );
 
       await client.query(
         `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
          VALUES ($1, $2, $3, $4, NOW())`,
-        [taskId, null, 'operator_retry', JSON.stringify({ previousPhase: task.phase, newPhase: fromPhase, reason })]
+        [taskId, null, 'operator_retry', sanitizePgJsonb({ previousPhase: task.phase, newPhase: fromPhase, reason })]
       );
     });
 
@@ -1881,7 +1962,7 @@ export class KruschStateManager {
       await client.query(
         `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
          VALUES ($1, $2, $3, $4, NOW())`,
-        [taskId, null, 'operator_reject_diff', JSON.stringify({ diffId, reason })]
+        [taskId, null, 'operator_reject_diff', sanitizePgJsonb({ diffId, reason })]
       );
     });
 

@@ -67,6 +67,7 @@ function parseNodeTapYamlFailures(lines = []) {
     const headerMatch = lines[i].match(/^\s*not ok\s+(\d+)\s*(?:-\s*(.+))?$/);
     if (!headerMatch) continue;
 
+    const headerIdx = i;
     const tapIndex = parseInt(headerMatch[1], 10);
     const subtest = headerMatch[2] ? headerMatch[2].trim() : null;
 
@@ -182,6 +183,7 @@ function parseNodeTapYamlFailures(lines = []) {
     const { step, stateField } = extractStepAndFieldMetadata(combinedText);
 
     tapErrors.push({
+      _sourceLineOffset: headerIdx,
       index: tapIndex,
       type: errorType,
       subtest,
@@ -274,10 +276,7 @@ export class KruschTestRunner {
     // 1. Prefer structured Node `node --test` TAP YAML blocks when present, preserving chronological order
     const tapErrors = parseNodeTapYamlFailures(lines);
 
-    const errors = [...tapErrors];
-    const seenKeys = new Set(
-      tapErrors.map((e) => `${e.type}|${e.file || ''}:${e.line || ''}|${(e.message || '').slice(0, 80)}`)
-    );
+    const collectedErrors = [...tapErrors];
 
     // Build line-range mask for TAP YAML blocks so generic line scanning does not duplicate YAML internals
     const tapLineMask = new Set();
@@ -307,12 +306,29 @@ export class KruschTestRunner {
       const line = lines[i];
       if (!line || !line.trim()) continue;
 
+      const isDiagnosticBoundary = (idx) => {
+        if (tapLineMask.has(idx)) return true;
+        const candidate = lines[idx];
+        if (!candidate || !candidate.trim()) return false;
+        return assertionRegex.test(candidate) || syntaxRegex.test(candidate);
+      };
+
       const collectNearbyFrames = (startIdx) => {
-        const frames = [];
-        for (let k = Math.max(0, startIdx - 2); k <= Math.min(lines.length - 1, startIdx + 8); k++) {
-          if (tapLineMask.has(k)) continue;
+        const forwardFrames = [];
+        for (let k = startIdx + 1; k <= Math.min(lines.length - 1, startIdx + 8); k++) {
+          if (isDiagnosticBoundary(k)) break;
           const loc = parseStackLocation(lines[k]);
-          if (loc) frames.push(loc);
+          if (loc) forwardFrames.push(loc);
+        }
+        let frames = forwardFrames;
+        if (frames.length === 0) {
+          const backwardFrames = [];
+          for (let k = startIdx - 1; k >= Math.max(0, startIdx - 2); k--) {
+            if (isDiagnosticBoundary(k)) break;
+            const loc = parseStackLocation(lines[k]);
+            if (loc) backwardFrames.unshift(loc);
+          }
+          frames = backwardFrames;
         }
         const sourceFrame = frames.find((f) => !isLikelyTestFile(f.file)) || null;
         const testFrame = frames.find((f) => isLikelyTestFile(f.file)) || null;
@@ -334,23 +350,20 @@ export class KruschTestRunner {
         const { primary, sourceFrame, testFrame } = collectNearbyFrames(i);
         const message = detailLines.join(' | ');
         const { step, stateField } = extractStepAndFieldMetadata(message);
-        const key = `AssertionError|${primary?.file || ''}:${primary?.line || ''}|${message.slice(0, 80)}`;
-        if (!seenKeys.has(key)) {
-          seenKeys.add(key);
-          errors.push({
-            type: 'AssertionError',
-            step,
-            stateField,
-            message,
-            file: primary ? primary.file : null,
-            line: primary ? primary.line : null,
-            column: primary ? primary.column : null,
-            sourceFile: sourceFrame ? sourceFrame.file : null,
-            sourceLine: sourceFrame ? sourceFrame.line : null,
-            testFile: testFrame ? testFrame.file : null,
-            testLine: testFrame ? testFrame.line : null
-          });
-        }
+        collectedErrors.push({
+          _sourceLineOffset: i,
+          type: 'AssertionError',
+          step,
+          stateField,
+          message,
+          file: primary ? primary.file : null,
+          line: primary ? primary.line : null,
+          column: primary ? primary.column : null,
+          sourceFile: sourceFrame ? sourceFrame.file : null,
+          sourceLine: sourceFrame ? sourceFrame.line : null,
+          testFile: testFrame ? testFrame.file : null,
+          testLine: testFrame ? testFrame.line : null
+        });
         continue;
       }
 
@@ -361,27 +374,35 @@ export class KruschTestRunner {
         if (/^['"]?test failed['"]?$/i.test(errMsg)) continue;
         const { primary, sourceFrame, testFrame } = collectNearbyFrames(i);
         const { step, stateField } = extractStepAndFieldMetadata(errMsg);
-        const key = `${errType}|${primary?.file || ''}:${primary?.line || ''}|${errMsg.slice(0, 80)}`;
-        if (!seenKeys.has(key)) {
-          seenKeys.add(key);
-          errors.push({
-            type: errType,
-            step,
-            stateField,
-            message: errMsg,
-            file: primary ? primary.file : null,
-            line: primary ? primary.line : null,
-            column: primary ? primary.column : null,
-            sourceFile: sourceFrame ? sourceFrame.file : null,
-            sourceLine: sourceFrame ? sourceFrame.line : null,
-            testFile: testFrame ? testFrame.file : null,
-            testLine: testFrame ? testFrame.line : null
-          });
-        }
+        collectedErrors.push({
+          _sourceLineOffset: i,
+          type: errType,
+          step,
+          stateField,
+          message: errMsg,
+          file: primary ? primary.file : null,
+          line: primary ? primary.line : null,
+          column: primary ? primary.column : null,
+          sourceFile: sourceFrame ? sourceFrame.file : null,
+          sourceLine: sourceFrame ? sourceFrame.line : null,
+          testFile: testFrame ? testFrame.file : null,
+          testLine: testFrame ? testFrame.line : null
+        });
       }
     }
 
-    return errors.slice(0, maxErrors);
+    collectedErrors.sort((a, b) => (a._sourceLineOffset ?? 0) - (b._sourceLineOffset ?? 0));
+    const seenKeys = new Set();
+    const dedupedErrors = [];
+    for (const err of collectedErrors) {
+      const key = `${err.type}|${err.file || ''}:${err.line || ''}|${(err.message || '').slice(0, 80)}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      const { _sourceLineOffset, ...cleanErr } = err;
+      dedupedErrors.push(cleanErr);
+      if (dedupedErrors.length >= maxErrors) break;
+    }
+    return dedupedErrors;
   }
 
   /**
