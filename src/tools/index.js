@@ -25,19 +25,23 @@ if (!openSqliteDb) {
   try {
     ({ openSqliteDb } = await import(sqliteBrickSpec));
   } catch {
-    const { DatabaseSync } = await import('node:sqlite');
-    openSqliteDb = (dbPath, opts = {}) => {
-      const readOnly = Boolean(opts.readOnly);
-      const busyTimeout = Number.isFinite(opts.busyTimeout) && opts.busyTimeout >= 0
-        ? Math.trunc(opts.busyTimeout)
-        : 1000;
-      const db = new DatabaseSync(dbPath, readOnly ? { readOnly: true } : undefined);
-      db.exec(`PRAGMA busy_timeout = ${busyTimeout};`);
-      return {
-        db,
-        close: () => db.close()
+    try {
+      const { DatabaseSync } = await import('node:sqlite');
+      openSqliteDb = (dbPath, opts = {}) => {
+        const readOnly = Boolean(opts.readOnly);
+        const busyTimeout = Number.isFinite(opts.busyTimeout) && opts.busyTimeout >= 0
+          ? Math.trunc(opts.busyTimeout)
+          : 1000;
+        const db = new DatabaseSync(dbPath, readOnly ? { readOnly: true } : undefined);
+        db.exec(`PRAGMA busy_timeout = ${busyTimeout};`);
+        return {
+          db,
+          close: () => db.close()
+        };
       };
-    };
+    } catch {
+      openSqliteDb = null;
+    }
   }
 }
 
@@ -82,6 +86,15 @@ function inspectBinaryOrSqliteFile(fullPath, relPath, byteSize) {
 
   const sqliteMagic = 'SQLite format 3\0';
   if (probeBuf.length >= 16 && probeBuf.subarray(0, 16).toString('latin1') === sqliteMagic) {
+    if (!openSqliteDb) {
+      return {
+        path: relPath,
+        binary: true,
+        format: 'sqlite3',
+        byteLength: byteSize,
+        error: 'Binary SQLite file could not be introspected: node:sqlite requires Node.js 22+.'
+      };
+    }
     let sqliteHandle = null;
     try {
       sqliteHandle = openSqliteDb(fullPath, { readOnly: true, busyTimeout: 1000 });
