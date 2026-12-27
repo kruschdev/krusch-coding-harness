@@ -461,7 +461,7 @@ export class KruschStateManager {
     }
     const runQuery = client.query.bind(client);
     const hash = crypto.createHash('sha256').update(stagedContent).digest('hex');
-    const originalHash = (originalContent !== null && originalContent !== undefined && originalContent !== '')
+    const originalHash = (originalContent !== null && originalContent !== undefined)
       ? crypto.createHash('sha256').update(originalContent).digest('hex')
       : null;
 
@@ -490,12 +490,15 @@ export class KruschStateManager {
       const isExpired = existing.lease_expires_at && new Date(existing.lease_expires_at) < new Date();
 
       if (existing.task_id === taskId) {
-        if (existing.status === 'APPLIED') {
+        if (existing.status !== 'PENDING') {
+          const reason = existing.status === 'APPLIED'
+            ? `has already been APPLIED by task '${taskId}'`
+            : `is currently '${existing.status}' for task '${taskId}'`;
           throw new Error(
-            `CONCURRENCY_LEASE_CONFLICT: File '${canonicalFilePath}' has already been APPLIED by task '${taskId}'. Staged modifications cannot overwrite applied state without explicit rollback or abort.`
+            `CONCURRENCY_LEASE_CONFLICT: File '${canonicalFilePath}' ${reason}. Staged modifications cannot overwrite ${existing.status.toLowerCase()} state without explicit rollback or abort.`
           );
         }
-        // Same task updating its staged diff, refresh lease TTL
+        // Same task updating its PENDING staged diff, refresh lease TTL
         const updateSql = `
           UPDATE krusch_staged_diffs
           SET original_content = $1, staged_content = $2, diff_patch = $3, sha256_hash = $4, original_sha256 = $5,
@@ -547,7 +550,63 @@ export class KruschStateManager {
       VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', $7, $8, NOW() + $9::interval, NOW())
       RETURNING *;
     `;
-    const res = await runQuery(sql, [taskId, targetProjectPath, canonicalFilePath, originalContent, stagedContent, diffPatch, hash, originalHash, ttlIntervalSql]);
+    let res;
+    let insertSavepointActive = false;
+    try {
+      if (client) {
+        await runQuery('SAVEPOINT krusch_stage_insert_sp');
+        insertSavepointActive = true;
+      }
+      res = await runQuery(sql, [taskId, targetProjectPath, canonicalFilePath, originalContent, stagedContent, diffPatch, hash, originalHash, ttlIntervalSql]);
+      if (insertSavepointActive) {
+        await runQuery('RELEASE SAVEPOINT krusch_stage_insert_sp');
+        insertSavepointActive = false;
+      }
+    } catch (insertErr) {
+      if (insertSavepointActive) {
+        try {
+          await runQuery('ROLLBACK TO SAVEPOINT krusch_stage_insert_sp');
+          await runQuery('RELEASE SAVEPOINT krusch_stage_insert_sp');
+          insertSavepointActive = false;
+        } catch (_spErr) {
+          // Ignore savepoint rollback failure if transaction is already aborted
+        }
+      }
+      if (insertErr?.code === '23505') {
+        let winner = null;
+        try {
+          const winnerRes = await runQuery(
+            `SELECT id, task_id, status, lease_expires_at FROM krusch_staged_diffs WHERE project_path = $1 AND file_path = $2 AND status IN ('PENDING', 'APPLYING', 'APPLIED') LIMIT 1`,
+            [targetProjectPath, canonicalFilePath]
+          );
+          winner = winnerRes.rows[0] || null;
+        } catch (_winnerErr) {
+          // Proceed with generic conflict details if winner lookup fails
+        }
+        const constraint = String(insertErr.constraint || '');
+        const isUnrelatedConstraint = constraint && !/lease|project_file_active|project_path|file_path/i.test(constraint);
+        if (winner || !isUnrelatedConstraint) {
+          const winnerTaskId = winner?.task_id || 'unknown';
+          const winnerStatus = winner?.status || 'PENDING';
+          const winnerExpiresAt = winner?.lease_expires_at || null;
+          const conflictErr = new Error(
+            `CONCURRENCY_LEASE_CONFLICT: File '${canonicalFilePath}' is currently held under ${winnerStatus} lease by task '${winnerTaskId}'. Cannot stage concurrent modification.`
+          );
+          conflictErr.leaseConflictEvent = {
+            taskId,
+            payload: {
+              filePath: canonicalFilePath,
+              conflictTaskId: winnerTaskId,
+              status: winnerStatus,
+              expiresAt: winnerExpiresAt,
+              concurrentInsert: true
+            }
+          };
+          throw conflictErr;
+        }
+      }
+      throw insertErr;
+    }
 
     // Store blobs into krusch_blobs for content-addressing & deduplication
     let savepointActive = false;
@@ -562,7 +621,7 @@ export class KruschStateManager {
          ON CONFLICT (sha256) DO NOTHING`,
         [hash, stagedContent, Buffer.byteLength(stagedContent, 'utf-8')]
       );
-      if (originalHash && originalContent) {
+      if (originalHash && originalContent !== null && originalContent !== undefined) {
         await runQuery(
           `INSERT INTO krusch_blobs (sha256, content, byte_size, created_at)
            VALUES ($1, $2, $3, NOW())
@@ -1123,7 +1182,7 @@ export class KruschStateManager {
       const targetDir = path.dirname(fullPath);
 
       const { exists: diskExists, content: diskContent } = readTextIfExists(fullPath, fsOps);
-      const diskHash = (diskContent !== null && diskContent !== '')
+      const diskHash = diskExists
         ? crypto.createHash('sha256').update(diskContent).digest('hex')
         : null;
 

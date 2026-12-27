@@ -355,9 +355,6 @@ function validateCheckpointStagedDiffs(projectPath, rawSnapshots, verifyOriginal
       if (lstat && lstat.isSymbolicLink()) {
         throw new Error(`CHECKPOINT_WORKSPACE_DRIFT: Target '${canonical.filePath}' is a symbolic link.`);
       }
-      if (normalizedOrigSha === null && resolvedOriginalContent === '' && !lstat) {
-        resolvedOriginalContent = null;
-      }
       const expectedSha =
         normalizedOrigSha ||
         (resolvedOriginalContent !== null ? sha256Utf8(resolvedOriginalContent) : null);
@@ -381,6 +378,20 @@ function validateCheckpointStagedDiffs(projectPath, rawSnapshots, verifyOriginal
         throw new Error(
           `CHECKPOINT_WORKSPACE_DRIFT: Expected newly created file '${canonical.filePath}' to be absent on disk before restore.`
         );
+      }
+    } else if (
+      normalizedOrigSha === null &&
+      resolvedOriginalContent === '' &&
+      !Object.hasOwn(snap, 'originalSha256')
+    ) {
+      let lstat = null;
+      try {
+        lstat = fs.lstatSync(fullDiskPath);
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') throw err;
+      }
+      if (!lstat) {
+        resolvedOriginalContent = null;
       }
     }
 

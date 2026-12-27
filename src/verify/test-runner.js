@@ -301,6 +301,8 @@ export class KruschTestRunner {
     const assertionRegex = /(AssertionError(?:\s*\[[^\]]+\])?:?\s*.*|Assertion failed.*|expected .+ received .+|E\s+AssertionError:.*|E\s+assert\s+.+)/i;
     const syntaxRegex = /(SyntaxError|ReferenceError|TypeError|RangeError|URIError|Error):\s*(.+)/i;
 
+    const claimedFrameLines = new Set();
+
     for (let i = 0; i < lines.length; i++) {
       if (tapLineMask.has(i)) continue;
       const line = lines[i];
@@ -318,15 +320,21 @@ export class KruschTestRunner {
         for (let k = startIdx + 1; k <= Math.min(lines.length - 1, startIdx + 8); k++) {
           if (isDiagnosticBoundary(k)) break;
           const loc = parseStackLocation(lines[k]);
-          if (loc) forwardFrames.push(loc);
+          if (loc) {
+            forwardFrames.push(loc);
+            claimedFrameLines.add(k);
+          }
         }
         let frames = forwardFrames;
         if (frames.length === 0) {
           const backwardFrames = [];
           for (let k = startIdx - 1; k >= Math.max(0, startIdx - 2); k--) {
-            if (isDiagnosticBoundary(k)) break;
+            if (isDiagnosticBoundary(k) || claimedFrameLines.has(k)) break;
             const loc = parseStackLocation(lines[k]);
-            if (loc) backwardFrames.unshift(loc);
+            if (loc) {
+              backwardFrames.unshift(loc);
+              claimedFrameLines.add(k);
+            }
           }
           frames = backwardFrames;
         }
@@ -395,7 +403,17 @@ export class KruschTestRunner {
     const seenKeys = new Set();
     const dedupedErrors = [];
     for (const err of collectedErrors) {
-      const key = `${err.type}|${err.file || ''}:${err.line || ''}|${(err.message || '').slice(0, 80)}`;
+      const normalizedMessage = String(err.message || '').replace(/\s+/g, ' ').trim();
+      const key = [
+        err.type || '',
+        err.file || '',
+        err.line ?? '',
+        err.column ?? '',
+        err.operator || '',
+        err.expected ?? '',
+        err.actual ?? '',
+        normalizedMessage
+      ].join('|');
       if (seenKeys.has(key)) continue;
       seenKeys.add(key);
       const { _sourceLineOffset, ...cleanErr } = err;

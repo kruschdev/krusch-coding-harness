@@ -8,8 +8,16 @@ export const VERIFICATION_FEEDBACK_MODES = Object.freeze({
   FIRST_MISMATCH: 'first_mismatch'
 });
 
+const HIDDEN_TESTS_PATH_RE =
+  /(?<![A-Za-z0-9_.-])(?:file:\/\/\/?)?(?:[A-Za-z]:[\\/])?(?:[^\s'"`()<>[\]{},;|=]*[\\/])?\.hidden_tests(?:[\\/][^\s'"`()<>[\]{},;|]*)?(?![A-Za-z0-9_.-])/gi;
+
 function containsHiddenTestsSegment(relPath = '') {
   return /(?:^|\/)\.hidden_tests(?:\/|$)/i.test(String(relPath).replace(/\\/g, '/'));
+}
+
+function redactHiddenTestPaths(text) {
+  if (typeof text !== 'string' || !/\.hidden_tests/i.test(text)) return text;
+  return text.replace(HIDDEN_TESTS_PATH_RE, '[redacted-protected-path]');
 }
 
 function isWithinCanonicalWorkspace(projectPath, targetDiskPath) {
@@ -146,7 +154,7 @@ export function formatFirstMismatchFeedback(
   if (effectiveErrors.length === 0) {
     const safeMaxFallback =
       Number.isInteger(maxFallbackChars) && maxFallbackChars > 0 ? maxFallbackChars : 1200;
-    const raw = `${testRun.stdout || ''}\n${testRun.stderr || ''}`.trim();
+    const raw = redactHiddenTestPaths(`${testRun.stdout || ''}\n${testRun.stderr || ''}`.trim());
     const bounded = raw.length > safeMaxFallback ? `${raw.slice(0, safeMaxFallback)}\n...[truncated]` : raw;
     return {
       hasStructuredMismatch: false,
@@ -176,17 +184,23 @@ export function formatFirstMismatchFeedback(
       : null;
 
   const safeRawFile = first.file && !containsHiddenTestsSegment(first.file) ? first.file : null;
+  const safeMessage = redactHiddenTestPaths(
+    first.message || (typeof first.stack === 'string' ? first.stack : '') || 'Verification mismatch'
+  );
+  const safeSubtest = first.subtest ? redactHiddenTestPaths(first.subtest) : null;
+  const safeExpected = typeof first.expected === 'string' ? redactHiddenTestPaths(first.expected) : (first.expected ?? null);
+  const safeActual = typeof first.actual === 'string' ? redactHiddenTestPaths(first.actual) : (first.actual ?? null);
   const normalizedFirst = {
     type: first.type || 'AssertionError',
-    subtest: first.subtest || null,
+    subtest: safeSubtest,
     step: first.step ?? null,
     stateField: first.stateField || null,
     operator: first.operator || null,
-    expected: first.expected ?? null,
-    actual: first.actual ?? null,
+    expected: safeExpected,
+    actual: safeActual,
     file: sourceRel || testRel || safeRawFile || null,
     line: (sourceRel ? sourceLine : testRel ? first.testLine : safeRawFile ? first.line : null) ?? null,
-    message: first.message || 'Verification mismatch'
+    message: safeMessage
   };
 
   const lines = ['[FIRST_STATE_MISMATCH — EARLIEST DIVERGENCE]'];
