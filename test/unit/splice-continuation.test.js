@@ -123,25 +123,32 @@ test('KruschStateMachine captureTrajectory + spliceContinuation replays from cle
 }));
 
 test('BUG-KCH-BINARY-READ-JSONB: read_file introspects SQLite3 DBs safely and recordEvent strips NUL bytes from JSONB', withRestoredEphemeralEnv(async () => {
-  const { DatabaseSync } = await import('node:sqlite');
+  let DatabaseSync = null;
+  try {
+    ({ DatabaseSync } = await import('node:sqlite'));
+  } catch {
+    DatabaseSync = null;
+  }
   const { KruschTools } = await import('../../src/tools/index.js');
   const { KruschStateManager } = await import('../../src/brain/state-manager.js');
   const { HARNESS_PHASES } = await import('../../src/workflow/fsm.js');
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kch-sqlite-read-'));
   try {
-    const dbFile = path.join(tmpDir, 'state.sqlite');
-    const db = new DatabaseSync(dbFile);
-    db.exec('CREATE TABLE items (id TEXT PRIMARY KEY, qty INTEGER, payload BLOB, note TEXT);');
-    db.exec('CREATE TABLE "items""quoted" (a TEXT);');
-    db.exec('CREATE VIEW recursive_bomb AS WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r) SELECT * FROM r;');
-    db.prepare('INSERT INTO items VALUES (?, ?, ?, ?)').run(
-      'sku-1',
-      7,
-      Buffer.from([0xde, 0xad, 0xbe, 0xef]),
-      'x'.repeat(400)
-    );
-    db.close();
+    if (DatabaseSync) {
+      const dbFile = path.join(tmpDir, 'state.sqlite');
+      const db = new DatabaseSync(dbFile);
+      db.exec('CREATE TABLE items (id TEXT PRIMARY KEY, qty INTEGER, payload BLOB, note TEXT);');
+      db.exec('CREATE TABLE "items""quoted" (a TEXT);');
+      db.exec('CREATE VIEW recursive_bomb AS WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r) SELECT * FROM r;');
+      db.prepare('INSERT INTO items VALUES (?, ?, ?, ?)').run(
+        'sku-1',
+        7,
+        Buffer.from([0xde, 0xad, 0xbe, 0xef]),
+        'x'.repeat(400)
+      );
+      db.close();
+    }
     fs.writeFileSync(path.join(tmpDir, 'blob.bin'), Buffer.from([0x89, 0x50, 0x00, 0x4e, 0x47]));
     fs.mkdirSync(path.join(tmpDir, '.hidden_tests'));
     fs.writeFileSync(path.join(tmpDir, '.hidden_tests/oracle.mjs'), 'secret\n', 'utf8');
@@ -153,15 +160,18 @@ test('BUG-KCH-BINARY-READ-JSONB: read_file introspects SQLite3 DBs safely and re
     });
     const tools = new KruschTools(task.id, tmpDir);
 
-    const sqliteRes = await tools.executeTool('read_file', { path: 'state.sqlite' }, { phase: HARNESS_PHASES.PLAN });
-    assert.equal(sqliteRes.binary, true);
-    assert.equal(sqliteRes.format, 'sqlite3');
-    assert.equal(sqliteRes.tables.length, 2, 'Should inspect real tables (including quoted identifier) while skipping recursive view');
-    assert.equal(sqliteRes.tables[0].table, 'items');
-    assert.equal(sqliteRes.tables[0].rowCount, 1);
-    assert.equal(sqliteRes.tables[0].sampleRows[0].payload, '[BLOB 4 bytes]');
-    assert.ok(sqliteRes.tables[0].sampleRows[0].note.endsWith('...[truncated]'));
-    assert.ok(!JSON.stringify(sqliteRes).includes('\\u0000'));
+    let sqliteRes = null;
+    if (DatabaseSync) {
+      sqliteRes = await tools.executeTool('read_file', { path: 'state.sqlite' }, { phase: HARNESS_PHASES.PLAN });
+      assert.equal(sqliteRes.binary, true);
+      assert.equal(sqliteRes.format, 'sqlite3');
+      assert.equal(sqliteRes.tables.length, 2, 'Should inspect real tables (including quoted identifier) while skipping recursive view');
+      assert.equal(sqliteRes.tables[0].table, 'items');
+      assert.equal(sqliteRes.tables[0].rowCount, 1);
+      assert.equal(sqliteRes.tables[0].sampleRows[0].payload, '[BLOB 4 bytes]');
+      assert.ok(sqliteRes.tables[0].sampleRows[0].note.endsWith('...[truncated]'));
+      assert.ok(!JSON.stringify(sqliteRes).includes('\\u0000'));
+    }
 
     // .hidden_tests must be hidden from list_dir / read_file(dir) and blocked across list_dir / read_file / edit_file / stage_diff
     const dirRes = await tools.executeTool('list_dir', { path: '.' }, { phase: HARNESS_PHASES.PLAN });

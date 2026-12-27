@@ -3,7 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+let DatabaseSync = null;
+try {
+  ({ DatabaseSync } = await import('node:sqlite'));
+} catch {
+  DatabaseSync = null;
+}
 
 import crypto from 'node:crypto';
 import {
@@ -184,7 +189,11 @@ test('Phase 3: ModelDrivenContextManager strict bounds, surrogate-safe prune, no
   assert.equal(tinyMsgs[1].content, 'x');
 });
 
-test('Phase 3: SQLite read_file inspection handles 64-bit BigInts and rejects NUL in edit_file', async () => {
+test('Phase 3: SQLite read_file inspection handles 64-bit BigInts and rejects NUL in edit_file', async (t) => {
+  if (!DatabaseSync) {
+    t.skip('node:sqlite requires Node.js 22+');
+    return;
+  }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-sqlite-'));
   try {
     const dbPath = path.join(tmp, 'big.sqlite');
@@ -470,7 +479,11 @@ test('Round 2: parseErrors collects all, sorts by source offset, then deduplicat
   assert.match(parsed[1].message, /beta boom/);
 });
 
-test('Round 2: SQLite read_file converts safe bigints to Number, unsafe bigints to string, and limits to 25 tables', async () => {
+test('Round 2: SQLite read_file converts safe bigints to Number, unsafe bigints to string, and limits to 25 tables', async (t) => {
+  if (!DatabaseSync) {
+    t.skip('node:sqlite requires Node.js 22+');
+    return;
+  }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-sqlite-r2-'));
   try {
     const dbPath = path.join(tmp, 'many.sqlite');
@@ -694,7 +707,11 @@ test('Astra R2: parseErrors does not steal preceding diagnostic frames and dedup
   assert.match(longParsed[1].message, /BETA$/);
 });
 
-test('Astra R2: SQLite read_file rowCountTruncated boundary at 100000 vs 100001 rows', async () => {
+test('Astra R2: SQLite read_file rowCountTruncated boundary at 100000 vs 100001 rows', async (t) => {
+  if (!DatabaseSync) {
+    t.skip('node:sqlite requires Node.js 22+');
+    return;
+  }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-sqlite-bound-'));
   try {
     const dbPath = path.join(tmp, 'boundary.sqlite');
