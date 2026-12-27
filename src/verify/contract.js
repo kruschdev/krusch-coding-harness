@@ -65,6 +65,23 @@ export class KruschVerificationContract {
   }
 
   /**
+   * Enforce strict single-command contract when `strictCommandOnly: true` is active.
+   */
+  static checkStrictCommand(command, options = {}) {
+    const configuredCmd = (options.allowedCommand || options.verificationCommand || '').trim();
+    if (!options.strictCommandOnly || !configuredCmd) {
+      return { allowed: true, reason: 'Strict command lock inactive' };
+    }
+    if ((command || '').trim() === configuredCmd) {
+      return { allowed: true, reason: 'Matched strict verification contract command' };
+    }
+    return {
+      allowed: false,
+      reason: `Strict verification contract active: only '${configuredCmd}' is permitted in VERIFY phase.`
+    };
+  }
+
+  /**
    * Execute verification against an isolated staged-tree sandbox.
    * Ensures the physical working tree is never touched during test verification.
    */
@@ -93,6 +110,28 @@ export class KruschVerificationContract {
 
     const timeoutMs = options.timeoutMs || contract?.timeoutMs || 60000;
     const isSandboxDisabled = options.sandbox === false || contract?.sandbox === false;
+    const strictCommandOnly = Boolean(options.strictCommandOnly || contract?.strictCommandOnly);
+
+    if (strictCommandOnly) {
+      const cap = KruschVerificationContract.checkStrictCommand(effectiveCommand, {
+        strictCommandOnly: true,
+        allowedCommand: contract?.command,
+        verificationCommand: options.verificationCommand || contract?.command
+      });
+      if (!cap.allowed) {
+        const errMessage = `Capability Violation: ${cap.reason}`;
+        return {
+          command: effectiveCommand,
+          exitCode: 126,
+          stdout: '',
+          stderr: errMessage,
+          passed: false,
+          durationMs: 0,
+          extractedErrors: [{ type: 'CapabilityViolation', message: errMessage }],
+          stagedTreeExecuted: true
+        };
+      }
+    }
 
     // If sandboxing is disabled or no staged diffs, run directly in projectPath
     if (isSandboxDisabled || !stagedDiffs || stagedDiffs.length === 0) {
@@ -138,6 +177,7 @@ export class KruschVerificationContract {
         stagedDiffs,
         options: {
           ...options,
+          strictCommandOnly,
           allowedCommand: contract?.command,
           verificationCommand: options.verificationCommand || contract?.command,
           timeoutMs

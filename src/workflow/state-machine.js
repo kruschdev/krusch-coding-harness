@@ -1,4 +1,7 @@
-import { KruschStateManager } from '../brain/state-manager.js';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { KruschStateManager, canonicalizePaths } from '../brain/state-manager.js';
 import { KruschContextClient } from '../brain/context-client.js';
 import { KruschCascadeRouter } from '../router/cascade.js';
 import { ModelRegistry } from '../models/registry.js';
@@ -8,6 +11,13 @@ import { KruschFailureClassifier, RSI_ACTION_TYPES } from './modular-rsi.js';
 import { KruschApprovalPolicy } from '../approvals/policy.js';
 import { evaluateTruncationGuard, evaluateVerifyOnStop } from '../approvals/policy-floor.js';
 import { KruschFSM, HARNESS_PHASES } from './fsm.js';
+import { CONTEXT_MODES, ModelDrivenContextManager } from './context-manager.js';
+import {
+  VERIFICATION_FEEDBACK_MODES,
+  formatFirstMismatchFeedback,
+  formatOutputOnlyFeedback
+} from '../verify/assertion-feedback.js';
+import { KruschVerificationContract } from '../verify/contract.js';
 
 function getPhaseObjective(phase, verificationCommand) {
   switch (phase) {
@@ -38,6 +48,19 @@ Phase Objective: Human-in-the-loop inspection and disk commit.
   }
 }
 
+function sliceWellFormedUtf16(str, maxChars) {
+  const s = String(str ?? '');
+  if (s.length <= maxChars) return s;
+  let end = Math.max(0, maxChars);
+  if (end > 0) {
+    const lastCode = s.charCodeAt(end - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return s.slice(0, end);
+}
+
 /**
  * Compact older tool outputs and bulky stage_diff payloads in conversation history
  * so multi-turn debugging stays within 16K local model context windows.
@@ -49,9 +72,10 @@ export function compactTurnMessages(messages, keepRecentMessages = 6, maxOldChar
       return msg;
     }
     if (msg.role === 'tool' && typeof msg.content === 'string' && msg.content.length > maxOldChars) {
+      const head = sliceWellFormedUtf16(msg.content, maxOldChars);
       return {
         ...msg,
-        content: `${msg.content.slice(0, maxOldChars)}\n...[compacted ${msg.content.length - maxOldChars} chars from earlier turn]`
+        content: `${head}\n...[compacted ${msg.content.length - head.length} chars from earlier turn]`
       };
     }
     if (msg.role === 'assistant' && Array.isArray(msg.tool_calls)) {
@@ -60,7 +84,8 @@ export function compactTurnMessages(messages, keepRecentMessages = 6, maxOldChar
           try {
             const parsed = JSON.parse(tc.function.arguments);
             if (typeof parsed.content === 'string' && parsed.content.length > 600) {
-              parsed.content = `${parsed.content.slice(0, 400)}\n...[compacted ${parsed.content.length - 400} chars of staged file content]`;
+              const head = sliceWellFormedUtf16(parsed.content, 400);
+              parsed.content = `${head}\n...[compacted ${parsed.content.length - head.length} chars of staged file content]`;
               return {
                 ...tc,
                 function: { ...tc.function, arguments: JSON.stringify(parsed) }
@@ -78,7 +103,378 @@ export function compactTurnMessages(messages, keepRecentMessages = 6, maxOldChar
   });
 }
 
+export const RESUMABLE_CHECKPOINT_PHASES = Object.freeze([
+  HARNESS_PHASES.PLAN,
+  HARNESS_PHASES.IMPLEMENT,
+  HARNESS_PHASES.VERIFY
+]);
+
+const PROTECTED_EVAL_SEGMENT_RE = /(?:^|[\\/])\.hidden_tests(?:[\\/]|$)/i;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+function toFiniteNonNegativeNumber(val, fallback = 0) {
+  if (
+    (typeof val !== 'number' && typeof val !== 'string') ||
+    (typeof val === 'string' && val.trim() === '')
+  ) {
+    return fallback;
+  }
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < 0) return fallback;
+  return num;
+}
+
+function sha256Utf8(content) {
+  return crypto.createHash('sha256').update(String(content), 'utf8').digest('hex');
+}
+
+/**
+ * Anti-Goodhart verified-progress vs. wasted-attempts balanced scorer (NetHack+ pattern, arXiv:2612.06161).
+ * Strictly anchors progress on executable oracle/test verification (never file-touch or line-churn counts),
+ * so unverified mutations always score 0.0 on balMin and balGeometric.
+ */
+export function computeVerifiedProgressBal(input = {}) {
+  const safeInput = input && typeof input === 'object' ? input : {};
+  const criteriaTotal = Math.trunc(toFiniteNonNegativeNumber(safeInput.criteriaTotal, 0));
+  const criteriaPassed = Math.min(
+    criteriaTotal,
+    Math.trunc(toFiniteNonNegativeNumber(safeInput.criteriaPassed, 0))
+  );
+  const strictPassed = Boolean(safeInput.strictPassed);
+  const smokePassed = Boolean(safeInput.smokePassed);
+
+  let verifiedDepth = 0;
+  if (criteriaTotal > 0) {
+    verifiedDepth = Math.min(1, criteriaPassed / criteriaTotal);
+  } else if (strictPassed) {
+    verifiedDepth = 1;
+  } else if (smokePassed) {
+    verifiedDepth = 0.5;
+  }
+
+  const attemptsUsed = Math.max(1, Math.trunc(toFiniteNonNegativeNumber(safeInput.attemptsUsed, 1)));
+  const wastedToolSteps = toFiniteNonNegativeNumber(safeInput.wastedToolSteps, 0);
+  const minActionBound = toFiniteNonNegativeNumber(safeInput.minActionBound, 0);
+  const wastedStepPenalty =
+    minActionBound > 0 ? wastedToolSteps / minActionBound : wastedToolSteps * 0.25;
+  const rawEfficiency = 1 / (1 + (attemptsUsed - 1) * 0.5 + wastedStepPenalty);
+  const attemptEfficiency = verifiedDepth > 0 ? Number(rawEfficiency.toFixed(6)) : 0;
+  const roundedDepth = Number(verifiedDepth.toFixed(6));
+  const balMin = Number(Math.min(roundedDepth, attemptEfficiency).toFixed(6));
+  const balGeometric = Number(Math.sqrt(roundedDepth * attemptEfficiency).toFixed(6));
+
+  return {
+    verifiedDepth: roundedDepth,
+    attemptEfficiency,
+    balMin,
+    balGeometric,
+    attemptsUsed,
+    wastedToolSteps
+  };
+}
+
+/**
+ * Prime-Agent-Explore (PAE) deterministic checkpoint selector (arXiv:2612.06161).
+ * Ranks saved phase-boundary checkpoints by verified progress first, then prefers clean
+ * PLAN -> IMPLEMENT discovery checkpoints when subsequent VERIFY attempts failed, tie-breaking
+ * by lowest failed tool steps and earliest turn number.
+ */
+export function selectBestPhaseCheckpoint(checkpoints = []) {
+  if (!Array.isArray(checkpoints) || checkpoints.length === 0) {
+    return null;
+  }
+
+  const valid = [];
+  for (let idx = 0; idx < checkpoints.length; idx++) {
+    const cp = checkpoints[idx];
+    if (!cp || typeof cp !== 'object' || Array.isArray(cp)) continue;
+    if (!RESUMABLE_CHECKPOINT_PHASES.includes(cp.toPhase)) continue;
+
+    let supersededByFailedVerify = false;
+    if (cp.toPhase === HARNESS_PHASES.VERIFY) {
+      for (let j = idx + 1; j < checkpoints.length; j++) {
+        const later = checkpoints[j];
+        if (!later || typeof later !== 'object') continue;
+        if (cp.sourceTaskId && later.sourceTaskId && later.sourceTaskId !== cp.sourceTaskId) continue;
+        if (
+          later.fromPhase === HARNESS_PHASES.VERIFY &&
+          later.toPhase === HARNESS_PHASES.IMPLEMENT &&
+          later.verifySnapshot?.latestPassed === false
+        ) {
+          supersededByFailedVerify = true;
+          break;
+        }
+        if (later.toPhase === HARNESS_PHASES.VERIFY || later.verifySnapshot?.latestPassed === true) {
+          break;
+        }
+      }
+    }
+
+    const explicitProgress = supersededByFailedVerify
+      ? 0
+      : typeof cp.verifiedProgress === 'number' && Number.isFinite(cp.verifiedProgress)
+        ? Math.max(0, Math.min(1, cp.verifiedProgress))
+        : cp.verifySnapshot?.latestPassed === true
+          ? 1
+          : 0;
+    const isCleanDiscoveryBoundary =
+      cp.fromPhase === HARNESS_PHASES.PLAN &&
+      cp.toPhase === HARNESS_PHASES.IMPLEMENT &&
+      toFiniteNonNegativeNumber(cp.verifySnapshot?.verifyFailures, 0) === 0;
+    const phaseRank = isCleanDiscoveryBoundary
+      ? 3
+      : !supersededByFailedVerify && cp.toPhase === HARNESS_PHASES.VERIFY && cp.verifySnapshot?.latestPassed === true
+        ? 4
+        : cp.toPhase === HARNESS_PHASES.IMPLEMENT
+          ? 2
+          : !supersededByFailedVerify && cp.toPhase === HARNESS_PHASES.VERIFY
+            ? 1
+            : 0;
+
+    valid.push({
+      cp,
+      explicitProgress,
+      phaseRank,
+      failedToolSteps: toFiniteNonNegativeNumber(cp.failedToolSteps, 0),
+      turnNumber: toFiniteNonNegativeNumber(cp.turnNumber, Number.MAX_SAFE_INTEGER),
+      idx
+    });
+  }
+
+  if (valid.length === 0) {
+    return null;
+  }
+
+  valid.sort((a, b) => {
+    if (b.explicitProgress !== a.explicitProgress) return b.explicitProgress - a.explicitProgress;
+    if (b.phaseRank !== a.phaseRank) return b.phaseRank - a.phaseRank;
+    if (a.failedToolSteps !== b.failedToolSteps) return a.failedToolSteps - b.failedToolSteps;
+    if (a.turnNumber !== b.turnNumber) return a.turnNumber - b.turnNumber;
+    return a.idx - b.idx;
+  });
+
+  return valid[0].cp;
+}
+
+function validateCheckpointStagedDiffs(projectPath, rawSnapshots, verifyOriginals = true) {
+  if (rawSnapshots === undefined || rawSnapshots === null) {
+    return [];
+  }
+  if (!Array.isArray(rawSnapshots)) {
+    throw new Error('INVALID_CHECKPOINT_SNAPSHOT: stagedDiffsSnapshot must be an array.');
+  }
+  const canonicalRoot = fs.realpathSync(projectPath);
+  const validated = [];
+  for (const snap of rawSnapshots) {
+    if (!snap || typeof snap !== 'object') {
+      throw new Error('INVALID_CHECKPOINT_SNAPSHOT: staged diff entry must be an object.');
+    }
+    const rawFilePath = typeof snap.filePath === 'string' ? snap.filePath.trim() : '';
+    if (!rawFilePath || typeof snap.stagedContent !== 'string') {
+      throw new Error('INVALID_CHECKPOINT_SNAPSHOT: filePath and stagedContent are required strings.');
+    }
+    if (PROTECTED_EVAL_SEGMENT_RE.test(rawFilePath)) {
+      throw new Error(`INVALID_CHECKPOINT_SNAPSHOT: Protected evaluation path '${rawFilePath}' cannot be staged.`);
+    }
+    const canonical = canonicalizePaths(canonicalRoot, rawFilePath);
+    const fullDiskPath = path.resolve(canonical.projectPath, canonical.filePath);
+    const relFromRoot = path.relative(canonical.projectPath, fullDiskPath);
+    if (
+      !relFromRoot ||
+      relFromRoot === '.' ||
+      relFromRoot.startsWith('..') ||
+      path.isAbsolute(relFromRoot) ||
+      PROTECTED_EVAL_SEGMENT_RE.test(relFromRoot)
+    ) {
+      throw new Error(
+        `INVALID_CHECKPOINT_SNAPSHOT: Path '${rawFilePath}' escapes workspace root or targets a protected directory.`
+      );
+    }
+
+    // Resolve deepest present path entry via lstatSync so dangling symlinks and intermediate dir symlinks are blocked
+    let probe = fullDiskPath;
+    let probeLstat = null;
+    while (true) {
+      try {
+        probeLstat = fs.lstatSync(probe);
+        break;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') throw err;
+        const parent = path.dirname(probe);
+        if (parent === probe) break;
+        probe = parent;
+      }
+    }
+    if (probeLstat && probeLstat.isSymbolicLink()) {
+      throw new Error(
+        `INVALID_CHECKPOINT_SNAPSHOT: Resolved path '${rawFilePath}' traverses a symbolic link or protected directory.`
+      );
+    }
+    if (probe === fullDiskPath && probeLstat && !probeLstat.isFile()) {
+      throw new Error(
+        `INVALID_CHECKPOINT_SNAPSHOT: Target '${rawFilePath}' exists on disk and is not a regular file.`
+      );
+    }
+    const realExisting = fs.realpathSync(probe);
+    const realTarget = path.join(realExisting, path.relative(probe, fullDiskPath));
+    const realRelFromRoot = path.relative(canonical.projectPath, realTarget);
+    if (
+      realTarget !== fullDiskPath ||
+      realRelFromRoot.startsWith('..') ||
+      path.isAbsolute(realRelFromRoot) ||
+      PROTECTED_EVAL_SEGMENT_RE.test(realRelFromRoot)
+    ) {
+      throw new Error(
+        `INVALID_CHECKPOINT_SNAPSHOT: Resolved path '${rawFilePath}' traverses a symbolic link or protected directory.`
+      );
+    }
+
+    let normalizedOrigSha = null;
+    if (snap.originalSha256 !== null && snap.originalSha256 !== undefined && snap.originalSha256 !== '') {
+      if (typeof snap.originalSha256 !== 'string' || !SHA256_HEX_RE.test(snap.originalSha256.trim())) {
+        throw new Error(`INVALID_CHECKPOINT_SNAPSHOT: originalSha256 for '${canonical.filePath}' must be a 64-char hex string.`);
+      }
+      normalizedOrigSha = snap.originalSha256.trim().toLowerCase();
+    }
+    if (typeof snap.originalContent === 'string' && normalizedOrigSha !== null) {
+      if (sha256Utf8(snap.originalContent) !== normalizedOrigSha) {
+        throw new Error(
+          `INVALID_CHECKPOINT_SNAPSHOT: originalContent SHA-256 mismatch against originalSha256 for '${canonical.filePath}'.`
+        );
+      }
+    }
+
+    let resolvedOriginalContent =
+      typeof snap.originalContent === 'string' ? snap.originalContent : null;
+
+    if (verifyOriginals) {
+      let lstat = null;
+      try {
+        lstat = fs.lstatSync(fullDiskPath);
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') throw err;
+      }
+      if (lstat && lstat.isSymbolicLink()) {
+        throw new Error(`CHECKPOINT_WORKSPACE_DRIFT: Target '${canonical.filePath}' is a symbolic link.`);
+      }
+      const expectedSha =
+        normalizedOrigSha ||
+        (resolvedOriginalContent !== null ? sha256Utf8(resolvedOriginalContent) : null);
+      if (expectedSha !== null) {
+        if (!lstat || !lstat.isFile()) {
+          throw new Error(
+            `CHECKPOINT_WORKSPACE_DRIFT: Expected existing file '${canonical.filePath}' matching originalSha256, but file is missing.`
+          );
+        }
+        const diskContent = fs.readFileSync(fullDiskPath, 'utf8');
+        const diskSha = sha256Utf8(diskContent);
+        if (diskSha !== expectedSha) {
+          throw new Error(
+            `CHECKPOINT_WORKSPACE_DRIFT: Disk SHA-256 mismatch on '${canonical.filePath}' (expected ${expectedSha.slice(0, 12)}, got ${diskSha.slice(0, 12)}).`
+          );
+        }
+        if (resolvedOriginalContent === null) {
+          resolvedOriginalContent = diskContent;
+        }
+      } else if (lstat) {
+        throw new Error(
+          `CHECKPOINT_WORKSPACE_DRIFT: Expected newly created file '${canonical.filePath}' to be absent on disk before restore.`
+        );
+      }
+    }
+
+    validated.push({
+      filePath: canonical.filePath,
+      originalContent: resolvedOriginalContent,
+      stagedContent: snap.stagedContent,
+      diffPatch: typeof snap.diffPatch === 'string' ? snap.diffPatch : null
+    });
+  }
+  return validated;
+}
+
+function sanitizeSpliceMessages(seedMessages, goal, optionPrompt = '', fallbackPhase = null) {
+  const valid = [];
+  if (Array.isArray(seedMessages)) {
+    for (const raw of seedMessages) {
+      if (!raw || typeof raw !== 'object') continue;
+      if (raw.role !== 'user' && raw.role !== 'assistant' && raw.role !== 'tool') continue;
+      valid.push(JSON.parse(JSON.stringify(raw)));
+    }
+  }
+  // Forward pass: drop any orphan interior/leading tool turns or assistant tool_calls lacking 1:1 tool responses
+  const cleaned = [];
+  for (let i = 0; i < valid.length; i++) {
+    const msg = valid[i];
+    if (msg.role === 'tool') continue;
+    if (msg.role === 'assistant' && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+      const expectedIds = msg.tool_calls.map((tc) => String(tc?.id || ''));
+      const toolGroup = [];
+      let j = i + 1;
+      while (j < valid.length && valid[j].role === 'tool') {
+        toolGroup.push(valid[j]);
+        j++;
+      }
+      const respondedIds = new Set(toolGroup.map((m) => (m.tool_call_id ? String(m.tool_call_id) : '')));
+      const allMatched =
+        expectedIds.every(Boolean) &&
+        new Set(expectedIds).size === expectedIds.length &&
+        toolGroup.length === expectedIds.length &&
+        toolGroup.every((m) => m.tool_call_id && expectedIds.includes(String(m.tool_call_id))) &&
+        expectedIds.every((id) => respondedIds.has(id));
+      if (allMatched) {
+        cleaned.push(msg, ...toolGroup);
+      }
+      i = j - 1;
+      continue;
+    }
+    cleaned.push(msg);
+  }
+  const coalesced = [];
+  for (const m of cleaned) {
+    const prev = coalesced[coalesced.length - 1];
+    const mHasTools = Array.isArray(m.tool_calls) && m.tool_calls.length > 0;
+    const prevHasTools = prev && Array.isArray(prev.tool_calls) && prev.tool_calls.length > 0;
+    if (
+      prev &&
+      prev.role === m.role &&
+      (m.role === 'user' || m.role === 'assistant') &&
+      !mHasTools &&
+      !prevHasTools
+    ) {
+      prev.content = `${prev.content || ''}\n\n${m.content || ''}`.trim();
+    } else {
+      coalesced.push(m);
+    }
+  }
+  valid.splice(0, valid.length, ...coalesced);
+  if (valid.length === 0 || valid[0].role !== 'user') {
+    valid.unshift({ role: 'user', content: `Execute the following engineering goal: ${goal}` });
+  }
+  const trimmedOption = typeof optionPrompt === 'string' ? optionPrompt.trim() : '';
+  if (trimmedOption) {
+    const last = valid[valid.length - 1];
+    if (last.role === 'user') {
+      last.content = `${last.content || ''}\n\n${trimmedOption}`.trim();
+    } else {
+      valid.push({ role: 'user', content: trimmedOption });
+    }
+  } else if (valid[valid.length - 1].role === 'assistant') {
+    valid.push({
+      role: 'user',
+      content: fallbackPhase
+        ? `Continue execution in phase ${fallbackPhase}.`
+        : `Continue execution toward goal: ${goal}`
+    });
+  }
+  return valid;
+}
+
 export class KruschStateMachine {
+  static RESUMABLE_CHECKPOINT_PHASES = RESUMABLE_CHECKPOINT_PHASES;
+  static computeVerifiedProgressBal = computeVerifiedProgressBal;
+  static selectBestPhaseCheckpoint = selectBestPhaseCheckpoint;
+
   constructor(options = {}) {
     this.options = options;
     this.router = new KruschCascadeRouter(options);
@@ -90,8 +486,27 @@ export class KruschStateMachine {
   /**
    * Run a goal through the complete invariant coding harness lifecycle.
    */
-  async runTask({ taskId = null, goal, projectPath = process.cwd(), maxTurns = 10, modelOverride = null, verificationCommand = null, autoApprove = undefined }) {
-    // 0. Startup Crash Recovery & Lease Maintenance: inspect and resolve in-flight applies, and prune expired leases
+  async runTask({
+    taskId = null,
+    goal,
+    projectPath = process.cwd(),
+    maxTurns = 10,
+    modelOverride = null,
+    verificationCommand = null,
+    autoApprove = undefined,
+    contextMode = undefined,
+    contextTokenBudget = undefined,
+    verificationFeedbackMode = undefined,
+    captureTrajectory = false,
+    spliceContinuation = null,
+    capturePhaseCheckpoints = false,
+    checkpointResume = null
+  }) {
+    if (spliceContinuation && checkpointResume) {
+      throw new Error('INVALID_CONTINUATION_CONFIG: Cannot combine spliceContinuation and checkpointResume in the same runTask call.');
+    }
+
+    // 0. Startup Crash Recovery & Lease Maintenance MUST run before workspace drift validation
     const recovered = await KruschStateManager.recoverInFlightApplies(projectPath);
     if (recovered.length > 0) {
       console.log(`[krusch] Recovered ${recovered.length} in-flight diff apply operation(s) from prior session.`);
@@ -101,10 +516,37 @@ export class KruschStateMachine {
       console.log(`[krusch] Pruned ${pruned.length} expired file concurrency lease(s).`);
     }
 
+    let resumeCheckpoint = null;
+    let validatedCheckpointDiffs = [];
+    if (checkpointResume !== null && checkpointResume !== undefined) {
+      if (typeof checkpointResume !== 'object' || Array.isArray(checkpointResume)) {
+        throw new Error('INVALID_CHECKPOINT_RESUME: checkpointResume must be an object.');
+      }
+      const rawCp = checkpointResume.checkpoint;
+      if (!rawCp || typeof rawCp !== 'object' || Array.isArray(rawCp)) {
+        throw new Error('INVALID_CHECKPOINT_RESUME: checkpointResume.checkpoint must be a non-null object.');
+      }
+      if (!RESUMABLE_CHECKPOINT_PHASES.includes(rawCp.toPhase)) {
+        throw new Error(
+          `INVALID_CHECKPOINT_PHASE: Checkpoint target phase '${String(rawCp.toPhase)}' is not resumable. Allowed: [${RESUMABLE_CHECKPOINT_PHASES.join(', ')}].`
+        );
+      }
+      const verifyOriginals = checkpointResume.verifyWorkspaceMatchesOriginals !== false;
+      validatedCheckpointDiffs = validateCheckpointStagedDiffs(
+        projectPath,
+        rawCp.stagedDiffsSnapshot,
+        verifyOriginals
+      );
+      if (rawCp.toPhase === HARNESS_PHASES.VERIFY && validatedCheckpointDiffs.length === 0) {
+        throw new Error('INVALID_CHECKPOINT_SNAPSHOT: VERIFY checkpoint requires at least one staged diff.');
+      }
+      resumeCheckpoint = rawCp;
+    }
+
     const pinnedModel = modelOverride || this.options.pinnedModel || null;
     const shouldAutoApprove = autoApprove !== undefined ? Boolean(autoApprove) : Boolean(this.policy.autoApprove);
 
-    // 1. Initialize Task in PostgreSQL Cognitive Substrate
+    // 1. Initialize Task in PostgreSQL Cognitive Substrate BEFORE mutating parent task leases
     let task;
     if (taskId) {
       task = await KruschStateManager.getTask(taskId);
@@ -121,6 +563,12 @@ export class KruschStateMachine {
             createdAt: new Date().toISOString()
           }
         });
+      } else if (task.phase === HARNESS_PHASES.COMMITTED || task.phase === HARNESS_PHASES.ABORTED) {
+        throw new Error(`INVALID_TASK_STATE: Task '${task.id}' is already in terminal phase '${task.phase}'.`);
+      } else if ((checkpointResume || spliceContinuation) && task.phase && task.phase !== HARNESS_PHASES.INIT) {
+        throw new Error(
+          `INVALID_TASK_STATE: Continuation resume requires INIT task phase, got '${task.phase}'.`
+        );
       }
     } else {
       task = await KruschStateManager.createTask({
@@ -136,21 +584,135 @@ export class KruschStateMachine {
       });
     }
 
-    const fsm = new KruschFSM(task.id, HARNESS_PHASES.INIT);
+    if (spliceContinuation && typeof spliceContinuation.parentTaskId === 'string' && spliceContinuation.parentTaskId.trim()) {
+      const parentId = spliceContinuation.parentTaskId.trim();
+      if (parentId !== task.id) {
+        try {
+          await KruschStateManager.rejectStagedDiff(
+            parentId,
+            null,
+            'Superseded by SPLICE bounded-option continuation'
+          );
+        } catch (_ignoreMissingParent) {
+          // Parent task may already be committed, aborted, or created in another DB session
+        }
+      }
+    }
+    if (resumeCheckpoint) {
+      const parentIds = new Set();
+      if (typeof resumeCheckpoint.sourceTaskId === 'string' && resumeCheckpoint.sourceTaskId.trim()) {
+        parentIds.add(resumeCheckpoint.sourceTaskId.trim());
+      }
+      if (typeof checkpointResume.parentTaskId === 'string' && checkpointResume.parentTaskId.trim()) {
+        parentIds.add(checkpointResume.parentTaskId.trim());
+      }
+      for (const pid of parentIds) {
+        if (pid === task.id) continue;
+        try {
+          await KruschStateManager.rejectStagedDiff(
+            pid,
+            null,
+            'Superseded by NetHack+ phase-boundary checkpoint resume'
+          );
+        } catch (_ignoreMissingSource) {
+          // Source task may already be committed, aborted, or created in another DB session
+        }
+      }
+    }
+
+    const initialContract = KruschVerificationContract.loadContract(projectPath);
+    const effectiveVerifyCmd =
+      (typeof initialContract?.command === 'string' && initialContract.command.trim()) ||
+      (typeof verificationCommand === 'string' && verificationCommand.trim()) ||
+      (typeof task.verification_command === 'string' && task.verification_command.trim()) ||
+      null;
+
+    const fsm = new KruschFSM(task.id, task.phase || HARNESS_PHASES.INIT);
     console.log(`[krusch] Initialized task ${task.id} in PostgreSQL (Phase: ${fsm.currentPhase})`);
+
+    let taskAbortedAndReleased = false;
+    const abortTaskAndReleaseLeases = async (reason) => {
+      if (taskAbortedAndReleased) return;
+      taskAbortedAndReleased = true;
+      const safeReason = String(reason || 'Task aborted');
+      await KruschStateManager.rejectStagedDiff(task.id, null, safeReason).catch(() => {});
+      if (fsm.currentPhase !== HARNESS_PHASES.ABORTED) {
+        await fsm.transitionTo(HARNESS_PHASES.ABORTED, { reason: safeReason }).catch(() => {});
+      }
+    };
+
+    const resolvedContextMode =
+      contextMode
+      || this.options.contextMode
+      || (process.env.KRUSCH_CONTEXT_MODE === CONTEXT_MODES.MODEL_DRIVEN
+        ? CONTEXT_MODES.MODEL_DRIVEN
+        : CONTEXT_MODES.SLIDING_WINDOW);
+    const isModelDrivenContext = resolvedContextMode === CONTEXT_MODES.MODEL_DRIVEN;
+    const resolvedTokenBudget =
+      [contextTokenBudget, this.options.contextTokenBudget, process.env.KRUSCH_CONTEXT_TOKEN_BUDGET]
+        .map((v) => Math.trunc(toFiniteNonNegativeNumber(v, 0)))
+        .find((n) => n > 0) || 16384;
+    const contextManager = isModelDrivenContext
+      ? new ModelDrivenContextManager({
+          tokenBudget: resolvedTokenBudget,
+          minKeepRecentBlocks: this.options.minKeepRecentBlocks,
+          hardFallbackRatio: this.options.hardFallbackRatio
+        })
+      : null;
+
+    const rawFeedbackMode =
+      verificationFeedbackMode
+      || this.options.verificationFeedbackMode
+      || process.env.KRUSCH_VERIFY_FEEDBACK_MODE
+      || VERIFICATION_FEEDBACK_MODES.RAW_OUTPUT;
+    const resolvedFeedbackMode = Object.values(VERIFICATION_FEEDBACK_MODES).includes(rawFeedbackMode)
+      ? rawFeedbackMode
+      : VERIFICATION_FEEDBACK_MODES.RAW_OUTPUT;
+    const verificationFeedbackMetrics = {
+      mode: resolvedFeedbackMode,
+      verifyRuns: 0,
+      verifyFailures: 0,
+      firstMismatchFormattedCount: 0,
+      suppressedCascadeErrors: 0
+    };
 
     const policy = new KruschApprovalPolicy({ autoApprove: shouldAutoApprove });
     const tools = new KruschTools(task.id, projectPath, {
       policy,
-      verificationCommand: task.verification_command
+      verificationCommand: effectiveVerifyCmd,
+      enableModelContextControl: isModelDrivenContext
     });
 
-    // 2. Assemble Grounded Context from AST & Memory
-    const context = await KruschContextClient.assembleContext(projectPath, goal);
-    const contextPromptBlock = KruschContextClient.formatContextPrompt(context);
+    try {
+      // 2. Assemble Grounded Context from AST & Memory
+      const context = await KruschContextClient.assembleContext(projectPath, goal);
+      const contextPromptBlock = KruschContextClient.formatContextPrompt(context);
 
-    // Transition INIT -> PLAN
-    await fsm.transitionTo(HARNESS_PHASES.PLAN);
+      // Transition INIT -> PLAN (and optional SPLICE / NetHack+ checkpoint fast-forward)
+      if (fsm.currentPhase === HARNESS_PHASES.INIT) {
+        await fsm.transitionTo(HARNESS_PHASES.PLAN);
+      }
+      if (spliceContinuation && spliceContinuation.startPhase === HARNESS_PHASES.IMPLEMENT && fsm.currentPhase === HARNESS_PHASES.PLAN) {
+        await fsm.transitionTo(HARNESS_PHASES.IMPLEMENT);
+      } else if (resumeCheckpoint) {
+        if (resumeCheckpoint.toPhase === HARNESS_PHASES.IMPLEMENT || resumeCheckpoint.toPhase === HARNESS_PHASES.VERIFY) {
+          if (fsm.currentPhase === HARNESS_PHASES.PLAN) {
+            await fsm.transitionTo(HARNESS_PHASES.IMPLEMENT);
+          }
+          for (const snap of validatedCheckpointDiffs) {
+            await KruschStateManager.stageDiff(task.id, {
+              filePath: snap.filePath,
+              originalContent: snap.originalContent,
+              stagedContent: snap.stagedContent,
+              diffPatch: snap.diffPatch,
+              projectPath
+            });
+          }
+          if (resumeCheckpoint.toPhase === HARNESS_PHASES.VERIFY && validatedCheckpointDiffs.length > 0 && fsm.currentPhase === HARNESS_PHASES.IMPLEMENT) {
+            await fsm.transitionTo(HARNESS_PHASES.VERIFY);
+          }
+        }
+      }
 
     // 3. Select Initial Model via Cascade Router
     let route = this.router.route(goal, {
@@ -171,42 +733,75 @@ export class KruschStateMachine {
       rationale: route.rationale
     });
 
-    // 4. Invariant Prompt Template with Token-Budgeted Context
-    const systemPrompt = `You are an engineering coding agent running within the Krusch harness.
-Your goal: "${goal}"
-
-${contextPromptBlock}
-
-Operating Workflow Rules:
-1. Phase-Scoped Tool Discipline: Each turn operates within an explicit FSM phase with designated tools.
-2. In PLAN phase: Inspect and read relevant files before modifying (use token-bounded 'read_file' and 'search_symbols').
-3. In IMPLEMENT phase: Use 'stage_diff' to propose modifications into PostgreSQL ACID storage.
-4. In VERIFY phase: Use 'run_command' to run existing tests or verify syntax.
-5. In APPROVAL_GATE phase: Apply staged diffs to disk via 'apply_staged_diff' once verified.`;
-
-    const messages = [
-      { role: 'user', content: `Execute the following engineering goal: ${goal}` }
-    ];
+    const messages = spliceContinuation
+      ? sanitizeSpliceMessages(spliceContinuation.seedMessages, goal, spliceContinuation.optionPrompt, fsm.currentPhase)
+      : resumeCheckpoint
+        ? sanitizeSpliceMessages(
+            resumeCheckpoint.messagesSnapshot,
+            goal,
+            checkpointResume.explorationDirective || '',
+            fsm.currentPhase
+          )
+        : [{ role: 'user', content: `Execute the following engineering goal: ${goal}` }];
 
     const turnHistory = [];
+    const trajectoryTrace = [];
+    const phaseCheckpoints = [];
+    let failedToolStepsTotal = resumeCheckpoint
+      ? toFiniteNonNegativeNumber(resumeCheckpoint.failedToolSteps, 0)
+      : 0;
     let consecutiveTestFailures = 0;
     let latestTestPassed = false;
     let latestFailureClass = null;
     let remediationCount = 0;
     const MAX_REMEDIATIONS = 3;
-    let hasReadInPlan = false;
+    let hasReadInPlan = Boolean(
+      spliceContinuation ||
+      (resumeCheckpoint && (resumeCheckpoint.hasReadInPlan || fsm.currentPhase !== HARNESS_PHASES.PLAN))
+    );
     let verifyFailureRevisits = 0;
     let verifyStopRetries = 0;
-    const maxPhaseRevisits = this.options.maxPhaseRevisits || 3;
+    const maxPhaseRevisits =
+      Number.isInteger(this.options.maxPhaseRevisits) && this.options.maxPhaseRevisits >= 0
+        ? this.options.maxPhaseRevisits
+        : 3;
+
+    const buildRunTaskResult = async (status, reason = undefined) => {
+      const allDiffs = await KruschStateManager.getStagedDiffs(task.id);
+      return {
+        status,
+        ...(reason !== undefined ? { reason } : {}),
+        taskId: task.id,
+        turnsExecuted: turnHistory.length,
+        stagedDiffsCount: allDiffs.length,
+        finalModel: route.modelId,
+        contextMetrics: contextManager
+          ? contextManager.getMetrics()
+          : {
+              contextMode: CONTEXT_MODES.SLIDING_WINDOW,
+              modelCompactions: 0,
+              emergencyFallbacks: 0,
+              tokensSavedEst: 0
+            },
+        verificationFeedbackMetrics,
+        ...(captureTrajectory ? { trajectoryTrace } : {}),
+        ...(capturePhaseCheckpoints ? { phaseCheckpoints } : {})
+      };
+    };
 
     for (let turnNum = 1; turnNum <= maxTurns; turnNum++) {
+      const phaseBeforeTurn = fsm.currentPhase;
       console.log(`[krusch] ─── Turn ${turnNum}/${maxTurns} [Phase: ${fsm.currentPhase} | Model: ${route.modelId}] ───`);
 
       // Trajectory health check
       const trajectoryStatus = this.guard.evaluateTrajectory(turnHistory);
       if (!trajectoryStatus.healthy) {
         console.warn(`[krusch] Trajectory Guard triggered: ${trajectoryStatus.reason}`);
-        if (trajectoryStatus.action === 'ESCALATE_TO_FRONTIER') {
+        if (
+          trajectoryStatus.action === 'ESCALATE_TO_FRONTIER' &&
+          route.stage !== 'FRONTIER_ESCALATION' &&
+          !pinnedModel
+        ) {
           route = this.router.route(goal, {
             pinnedModel,
             priorFailureCount: 2,
@@ -215,18 +810,39 @@ Operating Workflow Rules:
           });
           console.log(`[krusch] Escalating turn to frontier model: ${route.modelId}`);
           await KruschStateManager.updateTask(task.id, { currentModel: route.modelId });
+          await KruschStateManager.recordEvent(task.id, null, 'routing_decision', {
+            stage: route.stage,
+            modelId: route.modelId,
+            latencyMs: route.latencyMs,
+            costEstimate: route.costEstimate,
+            ruleId: route.ruleId,
+            rationale: route.rationale
+          });
         } else {
-          await fsm.transitionTo(HARNESS_PHASES.ABORTED, { reason: trajectoryStatus.reason });
-          return { status: HARNESS_PHASES.ABORTED, reason: trajectoryStatus.reason, taskId: task.id };
+          await abortTaskAndReleaseLeases(trajectoryStatus.reason);
+          return buildRunTaskResult(HARNESS_PHASES.ABORTED, trajectoryStatus.reason);
         }
+      }
+
+      const traceEntry = captureTrajectory
+        ? {
+            turnNumber: turnNum,
+            phase: fsm.currentPhase,
+            messagesSnapshotBefore: JSON.parse(JSON.stringify(messages)),
+            toolCalls: [],
+            error: null
+          }
+        : null;
+      if (traceEntry) {
+        trajectoryTrace.push(traceEntry);
       }
 
       // 1. Determine active phase and phase-scoped tool definitions
       const activeToolDefs = tools.getDefinitions(fsm.currentPhase);
-      const phaseDirective = getPhaseObjective(fsm.currentPhase, task.verification_command);
+      const phaseDirective = getPhaseObjective(fsm.currentPhase, effectiveVerifyCmd);
 
       // Refresh system prompt on each turn with current phase objective and context block
-      const dynamicSystemPrompt = `You are an engineering coding agent running within the Krusch harness.
+      const baseSystemPrompt = `You are an engineering coding agent running within the Krusch harness.
 Your goal: "${goal}"
 
 ${phaseDirective}
@@ -240,20 +856,50 @@ Operating Workflow Rules:
 4. In VERIFY phase: Use 'run_command' to run existing tests or verify syntax.
 5. In APPROVAL_GATE phase: Apply staged diffs to disk via 'apply_staged_diff' once verified.`;
 
+      const contextStaticBlock = contextManager
+        ? `\n\n${contextManager.getStaticSystemInstruction()}`
+        : '';
+      const dynamicSystemPrompt = `${baseSystemPrompt}${contextStaticBlock}`;
+
       // System message is always at index 0 and updated with active phase directive; compact older turns
-      const compactedHistory = compactTurnMessages(messages);
+      let compactedHistory;
+      if (contextManager) {
+        const prep = contextManager.prepareTurnMessages(messages, compactTurnMessages, dynamicSystemPrompt.length);
+        compactedHistory = prep.messages;
+        if (prep.emergencyFallbackTriggered) {
+          console.warn(`[krusch:context] Emergency sliding-window fallback triggered (${prep.estimatedTokensBefore} -> ${prep.estimatedTokensAfter} est. tokens).`);
+        }
+      } else {
+        compactedHistory = compactTurnMessages(messages);
+      }
       const turnMessages = [
         { role: 'system', content: dynamicSystemPrompt },
         ...compactedHistory
       ];
 
       // Execute Model Turn with phase-scoped tools
-      const adapter = this.registry.getAdapter(route.modelId);
-      const turnResult = await adapter.execute({
-        modelId: route.modelId,
-        messages: turnMessages,
-        tools: activeToolDefs
-      });
+      let turnResult;
+      try {
+        const adapter = this.registry.getAdapter(route.modelId);
+        turnResult = await adapter.execute({
+          modelId: route.modelId,
+          messages: turnMessages,
+          tools: activeToolDefs
+        });
+      } catch (execErr) {
+        const errMsg = execErr?.message || String(execErr);
+        await abortTaskAndReleaseLeases(`Model execution error: ${errMsg}`);
+        if (traceEntry) {
+          traceEntry.error = errMsg;
+          if (execErr && typeof execErr === 'object') {
+            execErr.trajectoryTrace = trajectoryTrace;
+          }
+        }
+        if (capturePhaseCheckpoints && execErr && typeof execErr === 'object') {
+          execErr.phaseCheckpoints = phaseCheckpoints;
+        }
+        throw execErr;
+      }
 
       // Record Turn in PostgreSQL
       const recordedTurn = await KruschStateManager.recordTurn(task.id, {
@@ -262,7 +908,10 @@ Operating Workflow Rules:
         inputMessages: turnMessages,
         outputText: turnResult.text,
         tokenUsage: turnResult.usage,
-        latencyMs: turnResult.latencyMs,
+        latencyMs:
+          typeof turnResult.latencyMs === 'number' && Number.isFinite(turnResult.latencyMs)
+            ? Math.max(0, Math.round(turnResult.latencyMs))
+            : null,
         routingStage: route.stage
       });
 
@@ -297,7 +946,7 @@ Operating Workflow Rules:
         assistantMessage.tool_calls = turnResult.toolCalls.map(tc => ({
           id: tc.id,
           type: 'function',
-          function: { name: tc.name, arguments: JSON.stringify(tc.args) }
+          function: { name: tc.name, arguments: JSON.stringify(tc.args ?? {}) }
         }));
       }
       messages.push(assistantMessage);
@@ -305,26 +954,65 @@ Operating Workflow Rules:
       let planFinishedSignal = false;
       let verificationRequested = false;
       let stagedInThisTurn = false;
+      let inspectedInThisTurn = false;
+      let compactedInThisTurn = false;
+      const deferredCompactions = [];
+      const verifyRunsThisTurn = [];
+      let lastNonDeferredToolMsgIdx = -1;
+      const turnContract =
+        fsm.currentPhase === HARNESS_PHASES.VERIFY
+          ? KruschVerificationContract.loadContract(projectPath)
+          : null;
+      const turnAuthoritativeVerifyCmd =
+        (typeof turnContract?.command === 'string' && turnContract.command.trim()) ||
+        effectiveVerifyCmd ||
+        null;
 
       // Execute Tool Invocations
       for (const toolCall of turnResult.toolCalls) {
-        if (toolCall.name === 'read_file' || toolCall.name === 'list_dir' || toolCall.name === 'search_symbols') {
-          if (fsm.currentPhase === HARNESS_PHASES.PLAN) {
-            hasReadInPlan = true;
-          }
-        }
-        if (toolCall.name === 'finish_plan') {
-          planFinishedSignal = true;
-        }
-        if (toolCall.name === 'stage_diff' || toolCall.name === 'edit_file') {
-          stagedInThisTurn = true;
-        }
-        if (toolCall.name === 'request_verification') {
-          verificationRequested = true;
+        if (toolCall.name === 'compact_context') {
+          compactedInThisTurn = true;
+          messages.push({
+            role: 'tool',
+            tool_call_id: toolCall.id,
+            content: JSON.stringify({ compacted: false, deferred: true })
+          });
+          deferredCompactions.push(toolCall);
+          continue;
         }
 
         console.log(`[krusch] Executing tool [${toolCall.name}]:`, JSON.stringify(toolCall.args));
         const result = await tools.executeTool(toolCall.name, toolCall.args, { phase: fsm.currentPhase });
+        const toolStepFailed = Boolean(result?.error || result?.ok === false || result?.passed === false);
+        if (toolStepFailed) {
+          failedToolStepsTotal += 1;
+        } else {
+          if (toolCall.name === 'read_file' || toolCall.name === 'list_dir' || toolCall.name === 'search_symbols') {
+            inspectedInThisTurn = true;
+            if (fsm.currentPhase === HARNESS_PHASES.PLAN) {
+              hasReadInPlan = true;
+            }
+          }
+          if (toolCall.name === 'finish_plan') {
+            planFinishedSignal = true;
+          }
+          if (toolCall.name === 'stage_diff' || toolCall.name === 'edit_file') {
+            stagedInThisTurn = true;
+          }
+          if (toolCall.name === 'request_verification') {
+            verificationRequested = true;
+          }
+        }
+        if (traceEntry) {
+          traceEntry.toolCalls.push({
+            name: toolCall.name,
+            args: toolCall.args,
+            hasError: Boolean(result?.error || result?.ok === false),
+            passed: typeof result?.passed === 'boolean' ? result.passed : undefined,
+            exitCode: Number.isInteger(result?.exitCode) ? result.exitCode : null,
+            errorSummary: sliceWellFormedUtf16(String(result?.error || result?.stderr || result?.stdout || ''), 600)
+          });
+        }
 
         // Record event in PostgreSQL
         await KruschStateManager.recordEvent(task.id, recordedTurn.id, `tool_${toolCall.name}`, {
@@ -334,13 +1022,28 @@ Operating Workflow Rules:
 
         // Test failure analysis via KruschFailureClassifier
         if (toolCall.name === 'run_command') {
-          latestTestPassed = result.passed;
-          if (!result.passed) {
+          const executedCmd = String(result?.command ?? toolCall.args?.command ?? '').trim();
+          const cmdPassed = Boolean(result?.passed && !result?.error && result?.exitCode === 0);
+          verifyRunsThisTurn.push({
+            command: executedCmd,
+            passed: cmdPassed,
+            exitCode: Number.isInteger(result?.exitCode) ? result.exitCode : (cmdPassed ? 0 : 1)
+          });
+
+          verificationFeedbackMetrics.verifyRuns++;
+          const isAuthOrUnconstrained =
+            !turnAuthoritativeVerifyCmd || executedCmd === turnAuthoritativeVerifyCmd;
+          if (!cmdPassed) {
+            latestTestPassed = false;
+            verificationFeedbackMetrics.verifyFailures++;
             consecutiveTestFailures++;
             const failureAttribution = KruschFailureClassifier.attributeFailure(result);
             latestFailureClass = failureAttribution.module;
             console.warn(`[krusch:classifier] Verification Failure attributed to [${failureAttribution.module}]: ${failureAttribution.diagnosis}`);
 
+            let toolFailureOutput = [result.stdout, result.stderr, result.error]
+              .filter((part) => typeof part === 'string' && part.length > 0)
+              .join('\n');
             let remediationPayload = null;
             if (remediationCount < MAX_REMEDIATIONS) {
               remediationCount++;
@@ -357,6 +1060,29 @@ Operating Workflow Rules:
               }
             }
 
+            if (resolvedFeedbackMode === VERIFICATION_FEEDBACK_MODES.FIRST_MISMATCH) {
+              const activeStagedDiffs = await KruschStateManager.getPendingDiffs(task.id);
+              const mismatchFeedback = formatFirstMismatchFeedback(result, {
+                projectPath,
+                stagedDiffs: activeStagedDiffs
+              });
+              toolFailureOutput = mismatchFeedback.formattedOutput;
+              if (mismatchFeedback.hasStructuredMismatch) {
+                verificationFeedbackMetrics.firstMismatchFormattedCount++;
+                verificationFeedbackMetrics.suppressedCascadeErrors += mismatchFeedback.suppressedCascadeCount;
+                if (
+                  remediationPayload &&
+                  (failureAttribution.actionType === RSI_ACTION_TYPES.FORMAT_ASSERTION_DIFF || mismatchFeedback.firstMismatch)
+                ) {
+                  remediationPayload.firstMismatch = mismatchFeedback.firstMismatch;
+                  remediationPayload.suppressedCascadeCount = mismatchFeedback.suppressedCascadeCount;
+                }
+              }
+            } else if (resolvedFeedbackMode === VERIFICATION_FEEDBACK_MODES.OUTPUT_ONLY) {
+              toolFailureOutput = formatOutputOnlyFeedback(result);
+              remediationPayload = null;
+            }
+
             // Escalate model if multiple consecutive verification failures occur
             if (consecutiveTestFailures >= 2 && route.stage !== 'FRONTIER_ESCALATION') {
               route = this.router.route(goal, {
@@ -368,24 +1094,42 @@ Operating Workflow Rules:
               });
               console.log(`[krusch] Escalating to [${route.modelId}] due to repeated verification failures.`);
               await KruschStateManager.updateTask(task.id, { currentModel: route.modelId });
+              await KruschStateManager.recordEvent(task.id, recordedTurn.id, 'routing_decision', {
+                stage: route.stage,
+                modelId: route.modelId,
+                latencyMs: route.latencyMs,
+                costEstimate: route.costEstimate,
+                ruleId: route.ruleId,
+                rationale: route.rationale
+              });
             }
 
             messages.push({
               role: 'tool',
               tool_call_id: toolCall.id,
               content: JSON.stringify({
-                output: result.stdout || result.stderr,
+                output: toolFailureOutput,
                 exit_code: result.exitCode,
                 passed: false,
-                diagnostic: failureAttribution.diagnosis,
+                diagnostic:
+                  resolvedFeedbackMode === VERIFICATION_FEEDBACK_MODES.OUTPUT_ONLY
+                    ? 'Verification suite failed.'
+                    : failureAttribution.diagnosis,
                 remediation: remediationPayload
               })
             });
+            lastNonDeferredToolMsgIdx = messages.length - 1;
             continue;
-          } else {
+          } else if (
+            isAuthOrUnconstrained &&
+            (turnAuthoritativeVerifyCmd !== null || !verifyRunsThisTurn.some((r) => !r.passed))
+          ) {
+            latestTestPassed = true;
             consecutiveTestFailures = 0;
             latestFailureClass = null;
             console.log(`[krusch:verify] Verification passed with exit code 0.`);
+          } else {
+            console.log(`[krusch:verify] Command exited 0 (awaiting clean authoritative verification).`);
           }
         }
 
@@ -394,6 +1138,38 @@ Operating Workflow Rules:
           tool_call_id: toolCall.id,
           content: JSON.stringify(result)
         });
+        lastNonDeferredToolMsgIdx = messages.length - 1;
+      }
+
+      if (contextManager && lastNonDeferredToolMsgIdx >= 0) {
+        const tailHint = contextManager.formatTailContextHint(messages, dynamicSystemPrompt.length);
+        if (tailHint) {
+          messages[lastNonDeferredToolMsgIdx].content = `${messages[lastNonDeferredToolMsgIdx].content}\n\n${tailHint}`;
+        }
+      }
+
+      // Execute deferred compact_context calls after all sibling tool outputs for this turn are attached
+      for (const dc of deferredCompactions) {
+        const compactResult = contextManager
+          ? contextManager.applyCompaction(messages, dc.args, { inFlightAssistantTail: false })
+          : {
+              compacted: false,
+              error: 'MODEL_CONTEXT_DISABLED',
+              reason: 'Model-driven context compaction is not enabled.'
+            };
+        console.log(`[krusch:context] Model invoked compact_context:`, JSON.stringify(compactResult));
+        await KruschStateManager.recordEvent(task.id, recordedTurn.id, 'tool_compact_context', {
+          args: dc.args,
+          result: compactResult
+        });
+        const slotIdx = messages.findLastIndex((m) => m.role === 'tool' && m.tool_call_id === dc.id);
+        if (slotIdx !== -1) {
+          messages[slotIdx] = {
+            role: 'tool',
+            tool_call_id: dc.id,
+            content: JSON.stringify(compactResult)
+          };
+        }
       }
 
       // ─── Post-Turn State-Evidence Evaluation ───
@@ -425,14 +1201,33 @@ Operating Workflow Rules:
           } else {
             console.warn(`[krusch:fsm] Verification requested but no pending diffs staged. Remaining in IMPLEMENT.`);
           }
-        } else if (!stagedInThisTurn && pendingDiffs.length > 0) {
+        } else if (!stagedInThisTurn && !compactedInThisTurn && !inspectedInThisTurn && pendingDiffs.length > 0) {
           await fsm.transitionTo(HARNESS_PHASES.VERIFY);
           console.log(`[krusch:fsm] Staging completed (${pendingDiffs.length} pending diffs). Transitioned IMPLEMENT -> VERIFY.`);
-        } else if (stagedInThisTurn) {
-          console.log(`[krusch:fsm] Active diff staged this turn. Remaining in IMPLEMENT for multi-file staging.`);
+        } else if (stagedInThisTurn || compactedInThisTurn || inspectedInThisTurn) {
+          console.log(`[krusch:fsm] Active work staged/inspected/compacted this turn. Remaining in IMPLEMENT.`);
         }
       } else if (fsm.currentPhase === HARNESS_PHASES.VERIFY) {
-        if (latestRun && latestRun.passed && latestRun.exit_code === 0) {
+        const authoritativeVerifyCmd = turnAuthoritativeVerifyCmd;
+        const ranCommandThisTurn = verifyRunsThisTurn.length > 0;
+        const matchingAuthRuns = authoritativeVerifyCmd
+          ? verifyRunsThisTurn.filter((r) => r.command === authoritativeVerifyCmd)
+          : verifyRunsThisTurn;
+        const latestMatchingAuthRun =
+          matchingAuthRuns.length > 0 ? matchingAuthRuns[matchingAuthRuns.length - 1] : null;
+        const anyFailedRunThisTurn = verifyRunsThisTurn.some((r) => !r.passed);
+        const authoritativeSuitePassedThisTurn = Boolean(
+          ranCommandThisTurn &&
+          latestMatchingAuthRun &&
+          latestMatchingAuthRun.passed &&
+          latestMatchingAuthRun.exitCode === 0 &&
+          (authoritativeVerifyCmd !== null || !anyFailedRunThisTurn) &&
+          latestRun &&
+          latestRun.passed &&
+          latestRun.exit_code === 0
+        );
+
+        if (authoritativeSuitePassedThisTurn) {
           await fsm.transitionTo(HARNESS_PHASES.APPROVAL_GATE);
           console.log(`[krusch:fsm] Ground-truth verification PASSED. Transitioned VERIFY -> APPROVAL_GATE.`);
 
@@ -442,20 +1237,23 @@ Operating Workflow Rules:
             console.log(`[krusch:fsm] Auto-applied ${batchResult.appliedCount} staged diff(s) to physical disk. Task COMMITTED.`);
           }
           break;
-        } else if (latestRun && !latestRun.passed && turnResult.toolCalls.some(tc => tc.name === 'run_command')) {
+        } else if (ranCommandThisTurn && !anyFailedRunThisTurn && authoritativeVerifyCmd && !latestMatchingAuthRun) {
+          const lastExploratoryCmd = verifyRunsThisTurn[verifyRunsThisTurn.length - 1].command;
+          console.warn(
+            `[krusch:guard] Exploratory command "${lastExploratoryCmd}" exited 0, but authoritative verification command "${authoritativeVerifyCmd}" has not passed yet. Remaining in VERIFY.`
+          );
+          messages.push({
+            role: 'user',
+            content: `Command "${lastExploratoryCmd}" exited 0, but ground-truth verification requires "${authoritativeVerifyCmd}" to pass with exit code 0 before unlocking APPROVAL_GATE. Execute "${authoritativeVerifyCmd}" via run_command.`
+          });
+          pushedUserReply = true;
+        } else if (ranCommandThisTurn && (anyFailedRunThisTurn || (latestMatchingAuthRun && !latestMatchingAuthRun.passed))) {
           verifyFailureRevisits++;
           if (verifyFailureRevisits >= maxPhaseRevisits) {
             const abortReason = `Exceeded maximum verification retry budget (${maxPhaseRevisits} revisits). Aborting task to prevent oscillation.`;
             console.error(`[krusch:fsm] ${abortReason}`);
-            await fsm.transitionTo(HARNESS_PHASES.ABORTED, { reason: abortReason });
-            return {
-              status: HARNESS_PHASES.ABORTED,
-              reason: abortReason,
-              taskId: task.id,
-              turnsExecuted: turnHistory.length,
-              stagedDiffsCount: pendingDiffs.length,
-              finalModel: route.modelId
-            };
+            await abortTaskAndReleaseLeases(abortReason);
+            return buildRunTaskResult(HARNESS_PHASES.ABORTED, abortReason);
           }
           await fsm.transitionTo(HARNESS_PHASES.IMPLEMENT);
           console.warn(`[krusch:fsm] Verification failed (attempt ${verifyFailureRevisits}/${maxPhaseRevisits}). Transitioned VERIFY -> IMPLEMENT to allow restaging.`);
@@ -468,50 +1266,89 @@ Operating Workflow Rules:
             latestRunPassed: false,
             verifyRetries: verifyStopRetries,
             maxVerifyRetries: maxPhaseRevisits,
-            verificationCommand: task.verification_command
+            verificationCommand: authoritativeVerifyCmd
           });
           if (!stopCheck.allowStop) {
             verifyStopRetries++;
             console.warn(`[krusch:guard] Verify-on-Stop Guard vetoed exit: ${stopCheck.reason}`);
             await KruschStateManager.recordEvent(task.id, recordedTurn.id, 'verify_on_stop_veto', stopCheck);
             if (stopCheck.action === 'ABORT_UNVERIFIED') {
-              await fsm.transitionTo(HARNESS_PHASES.ABORTED, { reason: stopCheck.reason });
-              return {
-                status: HARNESS_PHASES.ABORTED,
-                reason: stopCheck.reason,
-                taskId: task.id,
-                turnsExecuted: turnHistory.length,
-                stagedDiffsCount: pendingDiffs.length,
-                finalModel: route.modelId
-              };
+              await abortTaskAndReleaseLeases(stopCheck.reason);
+              return buildRunTaskResult(HARNESS_PHASES.ABORTED, stopCheck.reason);
             }
             messages.push({
               role: 'user',
               content: stopCheck.correctivePrompt
             });
             pushedUserReply = true;
+          } else if (pendingDiffs.length === 0 && fsm.canTransitionTo(HARNESS_PHASES.COMMITTED)) {
+            await fsm.transitionTo(HARNESS_PHASES.COMMITTED);
+            break;
+          } else {
+            break;
           }
         }
       }
 
       // Preserve strict user/assistant role alternation when a turn had no tool calls
       if (turnResult.toolCalls.length === 0 && !pushedUserReply) {
+        const promptToolDefs =
+          fsm.currentPhase === phaseBeforeTurn ? activeToolDefs : tools.getDefinitions(fsm.currentPhase);
         messages.push({
           role: 'user',
-          content: `Proceed with phase ${fsm.currentPhase} by invoking the appropriate tool (${activeToolDefs.map(t => t.name).join(', ')}).`
+          content: `Proceed with phase ${fsm.currentPhase} by invoking the appropriate tool (${promptToolDefs.map(t => t.name).join(', ')}).`
+        });
+      }
+
+      // Capture NetHack+-style phase-boundary checkpoint after state/message hygiene settles
+      if (
+        capturePhaseCheckpoints &&
+        fsm.currentPhase !== phaseBeforeTurn &&
+        RESUMABLE_CHECKPOINT_PHASES.includes(fsm.currentPhase)
+      ) {
+        const snapshotPendingDiffs = await KruschStateManager.getPendingDiffs(task.id);
+        const snapshotLatestRun = await KruschStateManager.getLatestVerificationRun(task.id);
+        const checkpointLatestPassed =
+          (phaseBeforeTurn === HARNESS_PHASES.IMPLEMENT && fsm.currentPhase === HARNESS_PHASES.VERIFY) ||
+          (phaseBeforeTurn === HARNESS_PHASES.VERIFY && fsm.currentPhase === HARNESS_PHASES.IMPLEMENT)
+            ? false
+            : snapshotLatestRun
+              ? Boolean(snapshotLatestRun.passed)
+              : latestTestPassed;
+        phaseCheckpoints.push({
+          checkpointId: `${task.id}:turn-${turnNum}:${phaseBeforeTurn}->${fsm.currentPhase}`,
+          sourceTaskId: task.id,
+          fromPhase: phaseBeforeTurn,
+          toPhase: fsm.currentPhase,
+          turnNumber: turnNum,
+          hasReadInPlan,
+          failedToolSteps: failedToolStepsTotal,
+          messagesSnapshot: JSON.parse(JSON.stringify(messages)),
+          stagedDiffsSnapshot: snapshotPendingDiffs.map((d) => ({
+            filePath: d.file_path,
+            originalContent: d.original_content ?? null,
+            stagedContent: d.staged_content,
+            diffPatch: d.diff_patch ?? null,
+            originalSha256: d.original_sha256 ?? null,
+            sha256Hash: d.sha256_hash ?? null
+          })),
+          verifySnapshot: {
+            verifyRuns: verificationFeedbackMetrics.verifyRuns,
+            verifyFailures: verificationFeedbackMetrics.verifyFailures,
+            latestPassed: checkpointLatestPassed,
+            latestExitCode: snapshotLatestRun ? snapshotLatestRun.exit_code : null,
+            latestFailureModule: latestFailureClass
+          },
+          createdAt: new Date().toISOString()
         });
       }
     }
 
-    // Check for pending staged diffs and return authoritative status
-    const allDiffs = await KruschStateManager.getStagedDiffs(task.id);
-    return {
-      status: fsm.currentPhase,
-      taskId: task.id,
-      turnsExecuted: turnHistory.length,
-      stagedDiffsCount: allDiffs.length,
-      finalModel: route.modelId
-    };
+      return buildRunTaskResult(fsm.currentPhase);
+    } catch (unhandledTaskErr) {
+      await abortTaskAndReleaseLeases(unhandledTaskErr?.message || String(unhandledTaskErr));
+      throw unhandledTaskErr;
+    }
   }
 }
 

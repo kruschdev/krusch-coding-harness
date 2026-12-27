@@ -1,11 +1,111 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { KruschStateManager, canonicalizePaths } from '../brain/state-manager.js';
 import { KruschContextClient } from '../brain/context-client.js';
 import { KruschTestRunner } from '../verify/test-runner.js';
 import { KruschVerificationContract } from '../verify/contract.js';
 import { KruschApprovalPolicy } from '../approvals/policy.js';
+import { COMPACT_CONTEXT_TOOL_DEF } from '../workflow/context-manager.js';
+
+function isHiddenTestsPath(relPath = '') {
+  return /(?:^|\/)\.hidden_tests(?:\/|$)/i.test(String(relPath).replace(/\\/g, '/'));
+}
+
+function sanitizeSampleRow(row) {
+  if (!row || typeof row !== 'object') return row;
+  const out = Object.create(null);
+  for (const [k, v] of Object.entries(row)) {
+    if (v instanceof Uint8Array || Buffer.isBuffer(v)) {
+      out[k] = `[BLOB ${v.byteLength} bytes]`;
+    } else if (typeof v === 'string') {
+      const clean = v.toWellFormed().replace(/\0/g, '');
+      out[k] = clean.length > 240 ? `${clean.slice(0, 240).toWellFormed()}...[truncated]` : clean;
+    } else if (typeof v === 'bigint') {
+      out[k] = v.toString();
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function inspectBinaryOrSqliteFile(fullPath, relPath, byteSize) {
+  let fd = null;
+  let probeBuf = Buffer.alloc(Math.min(8192, Math.max(0, byteSize)));
+  try {
+    fd = fs.openSync(fullPath, 'r');
+    const bytesRead = probeBuf.length > 0 ? fs.readSync(fd, probeBuf, 0, probeBuf.length, 0) : 0;
+    probeBuf = probeBuf.subarray(0, bytesRead);
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch (_ignore) {}
+    }
+  }
+
+  const sqliteMagic = 'SQLite format 3\0';
+  if (probeBuf.length >= 16 && probeBuf.subarray(0, 16).toString('latin1') === sqliteMagic) {
+    let db = null;
+    try {
+      db = new DatabaseSync(fullPath, { readOnly: true, timeout: 1000 });
+      db.exec('PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;');
+      const objects = db
+        .prepare(
+          "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'view', 'index', 'trigger') AND name NOT LIKE 'sqlite_%' ORDER BY type, name"
+        )
+        .all();
+      const tables = [];
+      for (const obj of objects) {
+        if (obj.type !== 'table') continue;
+        if (tables.length >= 25) break;
+        const safeIdent = `"${String(obj.name).replace(/"/g, '""')}"`;
+        const rowCount = Number(db.prepare(`SELECT COUNT(*) AS c FROM ${safeIdent}`).get()?.c || 0);
+        const sampleRows = db.prepare(`SELECT * FROM ${safeIdent} LIMIT 5`).all().map(sanitizeSampleRow);
+        tables.push({
+          table: obj.name,
+          ddl: typeof obj.sql === 'string' ? obj.sql.toWellFormed().replace(/\0/g, '').slice(0, 1200).toWellFormed() : null,
+          rowCount,
+          sampleRows
+        });
+      }
+      return {
+        path: relPath,
+        binary: true,
+        format: 'sqlite3',
+        byteLength: byteSize,
+        tables,
+        note: 'Binary SQLite3 database rendered as read-only schema + sample rows.'
+      };
+    } catch (err) {
+      return {
+        path: relPath,
+        binary: true,
+        format: 'sqlite3',
+        byteLength: byteSize,
+        error: `Binary SQLite file could not be introspected: ${err.message}`
+      };
+    } finally {
+      if (db) {
+        try {
+          db.close();
+        } catch (_ignore) {}
+      }
+    }
+  }
+
+  if (probeBuf.includes(0)) {
+    return {
+      path: relPath,
+      binary: true,
+      byteLength: byteSize,
+      error: `File '${relPath}' is a binary file (${byteSize} bytes) and cannot be rendered as UTF-8 text.`
+    };
+  }
+  return null;
+}
 
 export class KruschTools {
   constructor(taskId, projectPath, options = {}) {
@@ -13,6 +113,7 @@ export class KruschTools {
     this.projectPath = projectPath;
     this.policy = options.policy || new KruschApprovalPolicy(options);
     this.verificationCommand = options.verificationCommand || null;
+    this.enableModelContextControl = Boolean(options.enableModelContextControl);
   }
 
   getDefinitions(phase = null) {
@@ -126,20 +227,27 @@ export class KruschTools {
       }
     ];
 
+    if (this.enableModelContextControl) {
+      allDefs.push(COMPACT_CONTEXT_TOOL_DEF);
+    }
+
     if (!phase) {
       return allDefs;
     }
 
+    const withContextControl = (names) =>
+      this.enableModelContextControl ? [...names, 'compact_context'] : names;
+
     switch (phase) {
       case 'PLAN':
         // Discovery & formulation; read-only mapping + explicit plan completion
-        return allDefs.filter(t => ['read_file', 'list_dir', 'search_symbols', 'finish_plan'].includes(t.name));
+        return allDefs.filter(t => withContextControl(['read_file', 'list_dir', 'search_symbols', 'finish_plan']).includes(t.name));
       case 'IMPLEMENT':
         // Active staging into PostgreSQL ACID storage; stage and request verification
-        return allDefs.filter(t => ['read_file', 'list_dir', 'search_symbols', 'edit_file', 'stage_diff', 'request_verification'].includes(t.name));
+        return allDefs.filter(t => withContextControl(['read_file', 'list_dir', 'search_symbols', 'edit_file', 'stage_diff', 'request_verification']).includes(t.name));
       case 'VERIFY':
         // Verification testing; run test commands against staged changes; no stage_diff or apply
-        return allDefs.filter(t => ['read_file', 'list_dir', 'run_command'].includes(t.name));
+        return allDefs.filter(t => withContextControl(['read_file', 'list_dir', 'run_command']).includes(t.name));
       case 'APPROVAL_GATE':
         // Post-verification diff inspection and disk commit; no new diffs
         return allDefs.filter(t => ['read_file', 'list_dir', 'apply_staged_diff'].includes(t.name));
@@ -234,6 +342,9 @@ export class KruschTools {
       const targetRel = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : '.';
       try {
         const { projectPath, filePath } = canonicalizePaths(this.projectPath, targetRel);
+        if (isHiddenTestsPath(filePath)) {
+          return { error: `Access denied: '${targetRel}' is a protected evaluation directory.` };
+        }
         const fullPath = path.resolve(projectPath, filePath);
         if (!fs.existsSync(fullPath)) {
           return { error: `Directory not found: ${targetRel}` };
@@ -243,7 +354,7 @@ export class KruschTools {
           return { error: `Path is a file, not a directory: ${targetRel}. Use read_file instead.` };
         }
         const entries = fs.readdirSync(fullPath, { withFileTypes: true })
-          .filter(d => !d.name.startsWith('.git'))
+          .filter(d => !d.name.startsWith('.git') && d.name.toLowerCase() !== '.hidden_tests')
           .slice(0, 200)
           .map(d => (d.isDirectory() ? `${d.name}/` : d.name));
         return { path: filePath, entries, count: entries.length };
@@ -262,6 +373,9 @@ export class KruschTools {
         ({ projectPath, filePath } = canonicalizePaths(this.projectPath, args.path));
       } catch (err) {
         return { error: err.message };
+      }
+      if (isHiddenTestsPath(filePath)) {
+        return { error: `Access denied: '${args.path}' is a protected evaluation file.` };
       }
       const fullPath = path.resolve(projectPath, filePath);
 
@@ -283,7 +397,7 @@ export class KruschTools {
         const stat = fs.statSync(fullPath);
         if (stat.isDirectory()) {
           const entries = fs.readdirSync(fullPath, { withFileTypes: true })
-            .filter(d => !d.name.startsWith('.git'))
+            .filter(d => !d.name.startsWith('.git') && d.name.toLowerCase() !== '.hidden_tests')
             .slice(0, 100)
             .map(d => (d.isDirectory() ? `${d.name}/` : d.name));
           return {
@@ -291,9 +405,13 @@ export class KruschTools {
             directoryEntries: entries
           };
         }
+        const binaryInspection = inspectBinaryOrSqliteFile(fullPath, filePath, stat.size);
+        if (binaryInspection) {
+          return binaryInspection;
+        }
       }
 
-      const rawContent = stagedOverride !== null ? stagedOverride : fs.readFileSync(fullPath, 'utf-8');
+      const rawContent = (stagedOverride !== null ? stagedOverride : fs.readFileSync(fullPath, 'utf-8')).replace(/\0/g, '');
       const lines = rawContent.split('\n');
       const totalLines = lines.length;
 
@@ -331,6 +449,9 @@ export class KruschTools {
       }
 
       const { projectPath, filePath } = canonicalizePaths(this.projectPath, args.path);
+      if (isHiddenTestsPath(filePath)) {
+        return { error: `Access denied: '${args.path}' is a protected evaluation file.` };
+      }
       const fullPath = path.resolve(projectPath, filePath);
       const diskExists = fs.existsSync(fullPath) && !fs.statSync(fullPath).isDirectory();
       const originalContent = diskExists ? fs.readFileSync(fullPath, 'utf-8') : '';
@@ -385,6 +506,9 @@ export class KruschTools {
       }
 
       const { projectPath, filePath } = canonicalizePaths(this.projectPath, args.path);
+      if (isHiddenTestsPath(filePath)) {
+        return { error: `Access denied: '${args.path}' is a protected evaluation file.` };
+      }
       const fullPath = path.resolve(projectPath, filePath);
       const originalContent = (fs.existsSync(fullPath) && !fs.statSync(fullPath).isDirectory())
         ? fs.readFileSync(fullPath, 'utf-8')

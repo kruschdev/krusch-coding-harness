@@ -1,6 +1,207 @@
 import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
+
+function cleanStackFilePath(rawPath = '') {
+  if (!rawPath || typeof rawPath !== 'string') return null;
+  let trimmed = rawPath.trim().replace(/^['"(]+|['"),]+$/g, '');
+  if (!trimmed || trimmed.startsWith('node:') || trimmed.startsWith('internal/')) {
+    return null;
+  }
+  if (trimmed.startsWith('file://')) {
+    if (/^file:\/\/\/[A-Za-z]:\//.test(trimmed)) {
+      trimmed = decodeURIComponent(trimmed.slice('file:///'.length));
+    } else {
+      try {
+        trimmed = fileURLToPath(trimmed);
+      } catch (_) {
+        trimmed = trimmed.replace(/^file:\/\//, '');
+      }
+    }
+  }
+  return trimmed || null;
+}
+
+function parseStackLocation(text = '') {
+  if (!text || typeof text !== 'string') return null;
+  const match = text.match(
+    /((?:file:\/\/\/?[A-Za-z]:[^\s)'":]+|file:\/\/[^\s)'":]+|(?:[A-Za-z]:[\\/])?[a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9]+)):(\d+)(?::(\d+))?/
+  );
+  if (!match) return null;
+  const cleanedFile = cleanStackFilePath(match[1]);
+  if (!cleanedFile) return null;
+  return {
+    file: cleanedFile,
+    line: parseInt(match[2], 10),
+    column: match[3] ? parseInt(match[3], 10) : null
+  };
+}
+
+function isLikelyTestFile(filePath = '') {
+  if (!filePath) return false;
+  return /(?:^|[\/\\])(?:test|tests|__tests__|\.hidden_tests)(?:[\/\\]|$)|\.(?:test|spec)\.[a-zA-Z0-9]+$|(?:^|[\/\\])test_[^\/\\]+\.[a-zA-Z0-9]+$/i.test(filePath);
+}
+
+function extractStepAndFieldMetadata(text = '') {
+  if (!text || typeof text !== 'string') {
+    return { step: null, stateField: null };
+  }
+  const stepMatch =
+    text.match(/\[\s*(?:STEP|CYCLE|TURN|OP)\s*#?\s*(\d+)\s*\]/i) ||
+    text.match(/\b(?:step|cycle|turn|tick|op_index)\s*[=#:]\s*(\d+)\b/i) ||
+    text.match(/\b(?:at\s+|on\s+)(?:step|cycle|turn)\s+#?(\d+)\b/i);
+  const fieldMatch =
+    text.match(/\bfield\s*[=:]\s*([a-zA-Z0-9_.\[\]]+)/i) ||
+    text.match(/\bstate\.([a-zA-Z0-9_.\[\]]+)/);
+
+  return {
+    step: stepMatch ? parseInt(stepMatch[1], 10) : null,
+    stateField: fieldMatch ? fieldMatch[1] : null
+  };
+}
+
+function parseNodeTapYamlFailures(lines = []) {
+  const tapErrors = [];
+  for (let i = 0; i < lines.length; i++) {
+    const headerMatch = lines[i].match(/^\s*not ok\s+(\d+)\s*(?:-\s*(.+))?$/);
+    if (!headerMatch) continue;
+
+    const tapIndex = parseInt(headerMatch[1], 10);
+    const subtest = headerMatch[2] ? headerMatch[2].trim() : null;
+
+    let j = i + 1;
+    while (j < lines.length && lines[j].trim() === '') j++;
+    if (j >= lines.length || !/^\s*---\s*$/.test(lines[j])) {
+      continue;
+    }
+
+    const blockIndentMatch = lines[j].match(/^(\s*)---/);
+    const baseIndent = blockIndentMatch ? blockIndentMatch[1].length : 2;
+    const blockLines = [];
+    j++;
+    while (j < lines.length) {
+      if (new RegExp(`^\\s{0,${baseIndent}}\\.\\.\\.\\s*$`).test(lines[j])) {
+        break;
+      }
+      blockLines.push(lines[j]);
+      j++;
+    }
+    i = j;
+
+    const rawYaml = blockLines.join('\n');
+    const failureTypeMatch = rawYaml.match(/^\s*failureType:\s*['"]?([^'"\n]+)['"]?/m);
+    const failureType = failureTypeMatch ? failureTypeMatch[1].trim() : null;
+    if (failureType === 'subtestsFailed') {
+      continue;
+    }
+
+    const nameMatch = rawYaml.match(/^\s*name:\s*['"]?([^'"\n]+)['"]?/m);
+    const codeMatch = rawYaml.match(/^\s*code:\s*['"]?([^'"\n]+)['"]?/m);
+    const operatorMatch = rawYaml.match(/^\s*operator:\s*['"]?([^'"\n]+)['"]?/m);
+    const locationMatch = rawYaml.match(/^\s*location:\s*['"]?([^'"\n]+)['"]?/m);
+
+    const readYamlValue = (key) => {
+      const idx = blockLines.findIndex((l) => new RegExp(`^\\s*${key}:(?:\\s|$)`).test(l));
+      if (idx === -1) return null;
+      const line = blockLines[idx];
+      const keyIndent = line.match(/^(\s*)/)[1].length;
+      const inlineRest = line.replace(new RegExp(`^\\s*${key}:\\s*`), '').trim();
+      if (inlineRest && !/^\|[-+]?$|^>[-+]?$/.test(inlineRest)) {
+        return inlineRest;
+      }
+      const sub = [];
+      for (let k = idx + 1; k < blockLines.length; k++) {
+        const ln = blockLines[k];
+        if (!ln.trim()) continue;
+        const ind = ln.match(/^(\s*)/)[1].length;
+        if (ind <= keyIndent) break;
+        sub.push(ln.trim());
+        if (sub.length >= 6) break;
+      }
+      return sub.length > 0 ? `{ ${sub.join(', ')} }` : null;
+    };
+
+    const expectedValText = readYamlValue('expected');
+    const actualValText = readYamlValue('actual');
+
+    let errorBlockText = '';
+    const errScalar = rawYaml.match(/^\s*error:\s*['"]([^'"]+)['"]\s*$/m);
+    if (errScalar) {
+      errorBlockText = errScalar[1].trim();
+    } else {
+      const errBlockIdx = blockLines.findIndex((l) => /^\s*error:\s*\|[-+]?\s*$/.test(l));
+      if (errBlockIdx !== -1) {
+        const errIndent = blockLines[errBlockIdx].match(/^(\s*)/)[1].length;
+        const collected = [];
+        for (let k = errBlockIdx + 1; k < blockLines.length; k++) {
+          const ln = blockLines[k];
+          if (ln.trim() !== '' && ln.match(/^(\s*)/)[1].length <= errIndent) break;
+          collected.push(ln.trim());
+        }
+        errorBlockText = collected.filter(Boolean).join(' | ');
+      }
+    }
+
+    const stackFrames = [];
+    const stackIdx = blockLines.findIndex((l) => /^\s*stack:\s*\|[-+]?\s*$/.test(l));
+    if (stackIdx !== -1) {
+      const stackIndent = blockLines[stackIdx].match(/^(\s*)/)[1].length;
+      for (let k = stackIdx + 1; k < blockLines.length; k++) {
+        const ln = blockLines[k];
+        if (ln.trim() !== '' && ln.match(/^(\s*)/)[1].length <= stackIndent) break;
+        const loc = parseStackLocation(ln);
+        if (loc) stackFrames.push(loc);
+      }
+    }
+
+    const locFallback = locationMatch ? parseStackLocation(locationMatch[1]) : null;
+    const sourceFrame = stackFrames.find((f) => !isLikelyTestFile(f.file)) || null;
+    const testFrame = stackFrames.find((f) => isLikelyTestFile(f.file)) || stackFrames[0] || locFallback;
+    const primaryFrame = sourceFrame || testFrame || locFallback;
+
+    const expected = expectedValText;
+    const actual = actualValText;
+    const operator = operatorMatch ? operatorMatch[1].trim() : null;
+    const errorType =
+      (nameMatch && nameMatch[1].trim()) ||
+      (codeMatch && codeMatch[1].trim() === 'ERR_ASSERTION' ? 'AssertionError' : null) ||
+      'AssertionError';
+
+    const messageParts = [];
+    if (subtest) messageParts.push(`[${subtest}]`);
+    if (errorBlockText) {
+      messageParts.push(errorBlockText);
+    } else if (expected !== null || actual !== null) {
+      messageParts.push(`expected ${expected ?? '?'}, actual ${actual ?? '?'}${operator ? ` (${operator})` : ''}`);
+    } else {
+      messageParts.push(failureType || 'Test assertion failed');
+    }
+
+    const combinedText = `${subtest || ''} ${errorBlockText}`;
+    const { step, stateField } = extractStepAndFieldMetadata(combinedText);
+
+    tapErrors.push({
+      index: tapIndex,
+      type: errorType,
+      subtest,
+      step,
+      stateField,
+      operator,
+      expected,
+      actual,
+      message: messageParts.join(' ').trim(),
+      file: primaryFrame ? primaryFrame.file : null,
+      line: primaryFrame ? primaryFrame.line : null,
+      column: primaryFrame ? primaryFrame.column : null,
+      sourceFile: sourceFrame ? sourceFrame.file : null,
+      sourceLine: sourceFrame ? sourceFrame.line : null,
+      testFile: testFrame ? testFrame.file : null,
+      testLine: testFrame ? testFrame.line : null
+    });
+  }
+  return tapErrors;
+}
 
 export class KruschTestRunner {
   /**
@@ -63,45 +264,124 @@ export class KruschTestRunner {
   }
 
   /**
-   * Parse stdout and stderr to extract structured error diagnostics.
+   * Parse stdout and stderr to extract structured error diagnostics in execution order.
    */
-  static parseErrors(stdout = '', stderr = '') {
+  static parseErrors(stdout = '', stderr = '', options = {}) {
+    const maxErrors = Number.isInteger(options.maxErrors) && options.maxErrors > 0 ? options.maxErrors : 10;
     const combined = `${stdout}\n${stderr}`;
-    const errors = [];
     const lines = combined.split('\n');
 
-    const fileLineRegex = /([a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9]+):(\d+)(?::(\d+))?/;
-    const assertionRegex = /(AssertionError|Assertion failed|expected .+ received .+)/i;
-    const syntaxRegex = /(SyntaxError|ReferenceError|TypeError|Error): (.+)/i;
+    // 1. Prefer structured Node `node --test` TAP YAML blocks when present, preserving chronological order
+    const tapErrors = parseNodeTapYamlFailures(lines);
 
+    const errors = [...tapErrors];
+    const seenKeys = new Set(
+      tapErrors.map((e) => `${e.type}|${e.file || ''}:${e.line || ''}|${(e.message || '').slice(0, 80)}`)
+    );
+
+    // Build line-range mask for TAP YAML blocks so generic line scanning does not duplicate YAML internals
+    const tapLineMask = new Set();
     for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-
-      const syntaxMatch = line.match(syntaxRegex);
-      if (syntaxMatch) {
-        const fileMatch = line.match(fileLineRegex) || (lines[i + 1] && lines[i + 1].match(fileLineRegex));
-        errors.push({
-          type: syntaxMatch[1],
-          message: syntaxMatch[2].trim(),
-          file: fileMatch ? fileMatch[1] : null,
-          line: fileMatch ? parseInt(fileMatch[2], 10) : null
-        });
-        continue;
-      }
-
-      const assertMatch = line.match(assertionRegex);
-      if (assertMatch) {
-        const fileMatch = line.match(fileLineRegex) || (lines[i + 1] && lines[i + 1].match(fileLineRegex));
-        errors.push({
-          type: 'AssertionError',
-          message: line.trim(),
-          file: fileMatch ? fileMatch[1] : null,
-          line: fileMatch ? parseInt(fileMatch[2], 10) : null
-        });
+      if (/^\s*not ok\s+\d+/.test(lines[i])) {
+        tapLineMask.add(i);
+        let j = i + 1;
+        while (j < lines.length && lines[j].trim() === '') j++;
+        if (j < lines.length && /^\s*---\s*$/.test(lines[j])) {
+          const indent = lines[j].match(/^(\s*)---/)[1].length;
+          for (let k = j; k < lines.length; k++) {
+            tapLineMask.add(k);
+            if (new RegExp(`^\\s{0,${indent}}\\.\\.\\.\\s*$`).test(lines[k])) {
+              i = k;
+              break;
+            }
+          }
+        }
       }
     }
 
-    return errors.slice(0, 10);
+    const assertionRegex = /(AssertionError(?:\s*\[[^\]]+\])?:?\s*.*|Assertion failed.*|expected .+ received .+|E\s+AssertionError:.*|E\s+assert\s+.+)/i;
+    const syntaxRegex = /(SyntaxError|ReferenceError|TypeError|RangeError|URIError|Error):\s*(.+)/i;
+
+    for (let i = 0; i < lines.length; i++) {
+      if (tapLineMask.has(i)) continue;
+      const line = lines[i];
+      if (!line || !line.trim()) continue;
+
+      const collectNearbyFrames = (startIdx) => {
+        const frames = [];
+        for (let k = Math.max(0, startIdx - 2); k <= Math.min(lines.length - 1, startIdx + 8); k++) {
+          if (tapLineMask.has(k)) continue;
+          const loc = parseStackLocation(lines[k]);
+          if (loc) frames.push(loc);
+        }
+        const sourceFrame = frames.find((f) => !isLikelyTestFile(f.file)) || null;
+        const testFrame = frames.find((f) => isLikelyTestFile(f.file)) || null;
+        const primary = sourceFrame || testFrame || frames[0] || null;
+        return { primary, sourceFrame, testFrame };
+      };
+
+      const assertMatch = line.match(assertionRegex);
+      if (assertMatch) {
+        const detailLines = [line.trim().replace(/^E\s+/, '')];
+        for (let k = i + 1; k <= Math.min(lines.length - 1, i + 4); k++) {
+          const nextTrim = lines[k].trim();
+          if (!nextTrim) continue;
+          if (/^at\s+/.test(nextTrim) || parseStackLocation(nextTrim)) break;
+          if (/!==|===|expected|actual|received|\+ actual|- expected|^E\s+/i.test(nextTrim)) {
+            detailLines.push(nextTrim.replace(/^E\s+/, ''));
+          }
+        }
+        const { primary, sourceFrame, testFrame } = collectNearbyFrames(i);
+        const message = detailLines.join(' | ');
+        const { step, stateField } = extractStepAndFieldMetadata(message);
+        const key = `AssertionError|${primary?.file || ''}:${primary?.line || ''}|${message.slice(0, 80)}`;
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          errors.push({
+            type: 'AssertionError',
+            step,
+            stateField,
+            message,
+            file: primary ? primary.file : null,
+            line: primary ? primary.line : null,
+            column: primary ? primary.column : null,
+            sourceFile: sourceFrame ? sourceFrame.file : null,
+            sourceLine: sourceFrame ? sourceFrame.line : null,
+            testFile: testFrame ? testFrame.file : null,
+            testLine: testFrame ? testFrame.line : null
+          });
+        }
+        continue;
+      }
+
+      const syntaxMatch = line.match(syntaxRegex);
+      if (syntaxMatch) {
+        const errType = syntaxMatch[1];
+        const errMsg = syntaxMatch[2].trim();
+        if (/^['"]?test failed['"]?$/i.test(errMsg)) continue;
+        const { primary, sourceFrame, testFrame } = collectNearbyFrames(i);
+        const { step, stateField } = extractStepAndFieldMetadata(errMsg);
+        const key = `${errType}|${primary?.file || ''}:${primary?.line || ''}|${errMsg.slice(0, 80)}`;
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          errors.push({
+            type: errType,
+            step,
+            stateField,
+            message: errMsg,
+            file: primary ? primary.file : null,
+            line: primary ? primary.line : null,
+            column: primary ? primary.column : null,
+            sourceFile: sourceFrame ? sourceFrame.file : null,
+            sourceLine: sourceFrame ? sourceFrame.line : null,
+            testFile: testFrame ? testFrame.file : null,
+            testLine: testFrame ? testFrame.line : null
+          });
+        }
+      }
+    }
+
+    return errors.slice(0, maxErrors);
   }
 
   /**

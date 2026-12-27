@@ -34,7 +34,7 @@ export type HarnessPhase =
   | 'COMMITTED'
   | 'ABORTED';
 
-export const HARNESS_PHASES: Record<HarnessPhase, HarnessPhase>;
+export const HARNESS_PHASES: { readonly [K in HarnessPhase]: K };
 
 export interface TurnRecord {
   id: number;
@@ -148,9 +148,11 @@ export class KruschStateManager {
     verificationCommand?: string | null;
   }): Promise<TaskRecord>;
 
+  static canonicalizePaths(projectPath: string, filePath: string): { projectPath: string; filePath: string };
+
   static updateTask(
     taskId: string,
-    params: { phase?: HarnessPhase; currentModel?: string; metadata?: Record<string, any> }
+    params: { phase?: HarnessPhase; currentModel?: string | null; metadata?: Record<string, any> }
   ): Promise<TaskRecord>;
 
   static getTask(taskId: string): Promise<TaskRecord | null>;
@@ -165,7 +167,7 @@ export class KruschStateManager {
       thoughtTrace?: string | null;
       tokenUsage?: Record<string, any>;
       latencyMs?: number | null;
-      routingStage?: string;
+      routingStage?: string | null;
     }
   ): Promise<TurnRecord>;
 
@@ -177,8 +179,8 @@ export class KruschStateManager {
       filePath: string;
       originalContent?: string | null;
       stagedContent: string;
-      diffPatch?: string;
-      projectPath?: string;
+      diffPatch?: string | null;
+      projectPath?: string | null;
     }
   ): Promise<StagedDiffRecord>;
 
@@ -220,13 +222,13 @@ export class KruschStateManager {
     approval: {
       actionType: string;
       targetResource: string;
-      requestedByModel?: string;
-      status?: string;
+      requestedByModel?: string | null;
+      status?: ApprovalRecord['status'] | string;
       decisionReason?: string | null;
     }
   ): Promise<ApprovalRecord>;
 
-  static decideApproval(approvalId: number, status: string, decisionReason?: string): Promise<ApprovalRecord>;
+  static decideApproval(approvalId: number, status: ApprovalRecord['status'] | string, decisionReason?: string | null): Promise<ApprovalRecord>;
 
   static recordVerificationRun(
     taskId: string,
@@ -238,6 +240,11 @@ export class KruschStateManager {
       passed: boolean;
       failureModule?: string | null;
       extractedErrors?: any[];
+      sandboxType?: string | null;
+      sandboxConfig?: Record<string, any>;
+      envSnapshot?: Record<string, any>;
+      fileManifest?: any[];
+      replayToken?: string | null;
     },
     client?: any
   ): Promise<VerificationRunRecord>;
@@ -300,18 +307,97 @@ export class KruschTools {
   taskId: string;
   projectPath: string;
   policy: any;
-  constructor(taskId: string, projectPath: string, options?: any);
+  verificationCommand?: string | null;
+  enableModelContextControl?: boolean;
+  constructor(
+    taskId: string,
+    projectPath: string,
+    options?: {
+      policy?: any;
+      verificationCommand?: string | null;
+      enableModelContextControl?: boolean;
+      [key: string]: any;
+    }
+  );
   getDefinitions(phase?: HarnessPhase | string | null): any[];
   executeTool(name: string, args?: Record<string, any>, options?: { phase?: HarnessPhase | string | null }): Promise<any>;
 }
 
+export interface PhaseCheckpointSnapshot {
+  checkpointId: string;
+  sourceTaskId?: string;
+  fromPhase: HarnessPhase;
+  toPhase: 'PLAN' | 'IMPLEMENT' | 'VERIFY';
+  turnNumber: number;
+  hasReadInPlan?: boolean;
+  failedToolSteps?: number;
+  verifiedProgress?: number;
+  messagesSnapshot: Array<Record<string, any>>;
+  stagedDiffsSnapshot?: Array<{
+    filePath: string;
+    originalContent?: string | null;
+    stagedContent: string;
+    diffPatch?: string | null;
+    originalSha256?: string | null;
+    sha256Hash?: string | null;
+  }>;
+  verifySnapshot?: {
+    verifyRuns: number;
+    verifyFailures: number;
+    latestPassed: boolean;
+    latestExitCode?: number | null;
+    latestFailureModule?: string | null;
+  };
+  createdAt?: string;
+}
+
 export class KruschStateMachine {
+  static readonly RESUMABLE_CHECKPOINT_PHASES: readonly ('PLAN' | 'IMPLEMENT' | 'VERIFY')[];
+  static computeVerifiedProgressBal(params?: {
+    criteriaPassed?: number;
+    criteriaTotal?: number;
+    strictPassed?: boolean;
+    smokePassed?: boolean;
+    attemptsUsed?: number;
+    wastedToolSteps?: number;
+    minActionBound?: number;
+    [key: string]: any;
+  }): {
+    verifiedDepth: number;
+    attemptEfficiency: number;
+    balMin: number;
+    balGeometric: number;
+    attemptsUsed: number;
+    wastedToolSteps: number;
+  };
+  static selectBestPhaseCheckpoint(checkpoints?: PhaseCheckpointSnapshot[]): PhaseCheckpointSnapshot | null;
+
   constructor(options?: any);
   runTask(params: {
+    taskId?: string | null;
     goal: string;
     projectPath?: string;
     maxTurns?: number;
     modelOverride?: string | null;
+    verificationCommand?: string | null;
+    autoApprove?: boolean;
+    contextMode?: string;
+    contextTokenBudget?: number;
+    verificationFeedbackMode?: string;
+    captureTrajectory?: boolean;
+    spliceContinuation?: {
+      parentTaskId?: string | null;
+      startPhase?: HarnessPhase | string;
+      seedMessages?: Array<Record<string, any>>;
+      optionPrompt?: string;
+    } | null;
+    capturePhaseCheckpoints?: boolean;
+    checkpointResume?: {
+      checkpoint: PhaseCheckpointSnapshot;
+      parentTaskId?: string | null;
+      explorationDirective?: string;
+      verifyWorkspaceMatchesOriginals?: boolean;
+    } | null;
   }): Promise<{
     status: HarnessPhase;
     reason?: string;
@@ -319,6 +405,10 @@ export class KruschStateMachine {
     turnsExecuted: number;
     stagedDiffsCount: number;
     finalModel: string;
+    contextMetrics?: Record<string, any>;
+    verificationFeedbackMetrics?: Record<string, any>;
+    trajectoryTrace?: Array<Record<string, any>>;
+    phaseCheckpoints?: PhaseCheckpointSnapshot[];
   }>;
 }
 
@@ -533,11 +623,11 @@ export function planHarnessDisjointWaves(params?: {
 export class KruschSandbox {
   static isBwrapAvailable(): boolean;
   static validateCapability(command: string): { allowed: boolean; reason?: string };
-  static computeReplayToken(params: { command: string; env?: Record<string, string>; stagedTreePath: string; stagedDiffs?: any[] }): string;
+  static computeReplayToken(params: { command: string; env?: Record<string, string | undefined>; stagedTreePath: string; stagedDiffs?: any[] }): string;
   static runInSandbox(params: {
     command: string;
     cwd: string;
-    env?: Record<string, string>;
+    env?: Record<string, string | undefined>;
     timeoutMs?: number;
     maxBufferBytes?: number;
     stagedDiffs?: any[];

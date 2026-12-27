@@ -246,6 +246,33 @@ function parseJournalFiles(rawFiles) {
   return [];
 }
 
+function sanitizePgString(str) {
+  return typeof str === 'string' ? str.toWellFormed().replace(/\0/g, '') : str ?? null;
+}
+
+function sanitizePgValue(val) {
+  if (typeof val === 'string') return val.toWellFormed().replace(/\0/g, '');
+  if (val && typeof val === 'object' && typeof val.toJSON === 'function') {
+    return sanitizePgValue(val.toJSON());
+  }
+  if (Array.isArray(val)) return val.map(sanitizePgValue);
+  if (val && typeof val === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      const safeKey = k.toWellFormed().replace(/\0/g, '');
+      if (safeKey === '__proto__' || safeKey === 'constructor' || safeKey === 'prototype') continue;
+      out[safeKey] = sanitizePgValue(v);
+    }
+    return out;
+  }
+  return val;
+}
+
+function sanitizePgJsonb(val) {
+  const serialized = JSON.stringify(sanitizePgValue(val ?? null));
+  return serialized === undefined ? 'null' : serialized;
+}
+
 export class KruschStateManager {
   /**
    * Create a new task in PostgreSQL with resolved verification_command.
@@ -258,7 +285,15 @@ export class KruschStateManager {
       VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())
       RETURNING *;
     `;
-    const res = await query(sql, [taskId, goal, projectPath, phase, currentModel, JSON.stringify(metadata), resolvedVerificationCmd]);
+    const res = await query(sql, [
+      taskId,
+      sanitizePgString(goal) || '',
+      projectPath,
+      phase,
+      currentModel,
+      sanitizePgJsonb(metadata || {}),
+      sanitizePgString(resolvedVerificationCmd)
+    ]);
     return res.rows[0];
   }
 
@@ -280,7 +315,7 @@ export class KruschStateManager {
     }
     if (metadata !== undefined) {
       updates.push(`metadata = metadata || $${paramIndex++}::jsonb`);
-      values.push(JSON.stringify(metadata));
+      values.push(sanitizePgJsonb(metadata));
     }
     updates.push(`updated_at = NOW()`);
 
@@ -344,11 +379,11 @@ export class KruschStateManager {
       taskId,
       turnNumber,
       modelId,
-      JSON.stringify(inputMessages || []),
-      outputText || null,
-      thoughtTrace || null,
-      JSON.stringify(tokenUsage || {}),
-      latencyMs || null,
+      sanitizePgJsonb(inputMessages || []),
+      sanitizePgString(outputText) || null,
+      sanitizePgString(thoughtTrace) || null,
+      sanitizePgJsonb(tokenUsage || {}),
+      latencyMs ?? null,
       routingStage || 'DIRECT'
     ]);
     return res.rows[0];
@@ -358,12 +393,13 @@ export class KruschStateManager {
    * Record a lifecycle or tool event.
    */
   static async recordEvent(taskId, turnId, eventType, payload) {
+    const safePayloadJson = sanitizePgJsonb(payload || {});
     const sql = `
       INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
       VALUES ($1, $2, $3, $4, NOW())
       RETURNING *;
     `;
-    const res = await query(sql, [taskId, turnId || null, eventType, JSON.stringify(payload || {})]);
+    const res = await query(sql, [taskId, turnId || null, eventType, safePayloadJson]);
     return res.rows[0];
   }
 
@@ -1549,17 +1585,17 @@ export class KruschStateManager {
     `;
     const params = [
       taskId,
-      command,
+      sanitizePgString(command) || '',
       exitCode,
-      stdout,
-      stderr,
+      sanitizePgString(stdout) ?? '',
+      sanitizePgString(stderr) ?? '',
       passed,
-      failureModule,
-      JSON.stringify(extractedErrors || []),
+      sanitizePgString(failureModule),
+      sanitizePgJsonb(extractedErrors || []),
       sandboxType || 'process',
-      JSON.stringify(sandboxConfig || {}),
-      JSON.stringify(envSnapshot || {}),
-      JSON.stringify(fileManifest || []),
+      sanitizePgJsonb(sandboxConfig || {}),
+      sanitizePgJsonb(envSnapshot || {}),
+      sanitizePgJsonb(fileManifest || []),
       replayToken || null
     ];
 
@@ -1638,13 +1674,13 @@ export class KruschStateManager {
       `;
       const runRes = await client.query(insertSql, [
         taskId,
-        verifData.command,
+        sanitizePgString(verifData.command) || '',
         verifData.exitCode,
-        verifData.stdout,
-        verifData.stderr,
+        sanitizePgString(verifData.stdout) ?? '',
+        sanitizePgString(verifData.stderr) ?? '',
         verifData.passed,
-        verifData.failureModule || null,
-        JSON.stringify(verifData.extractedErrors || [])
+        sanitizePgString(verifData.failureModule) || null,
+        sanitizePgJsonb(verifData.extractedErrors || [])
       ]);
 
       let transitionResult = null;
