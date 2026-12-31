@@ -442,6 +442,7 @@ export function atomicWriteFile(targetPath, content, fsOps = fs, options = {}) {
     options.onTempCreated(tempFileName);
   }
   const fd = fsOps.openSync(tempPath, 'w');
+  let beforeRenameFailed = false;
   try {
     let writeErr = null;
     try {
@@ -462,15 +463,30 @@ export function atomicWriteFile(targetPath, content, fsOps = fs, options = {}) {
       }
     }
     if (typeof options?.beforeRename === 'function') {
-      options.beforeRename();
+      try {
+        options.beforeRename();
+      } catch (beforeRenameErr) {
+        beforeRenameFailed = true;
+        throw beforeRenameErr;
+      }
     }
     fsOps.renameSync(tempPath, targetPath);
   } catch (err) {
-    try {
-      fsOps.unlinkSync(tempPath);
-    } catch (unlinkErr) {
-      if (unlinkErr && unlinkErr.code !== 'ENOENT') {
-        console.warn(`[KruschStateManager] Failed to unlink partial atomic temp file ${tempPath}: ${unlinkErr.message}`);
+    let safeToUnlink = !beforeRenameFailed && err?.code !== 'JOURNAL_PATH_ESCAPE';
+    if (safeToUnlink && typeof options?.beforeRename === 'function') {
+      try {
+        options.beforeRename();
+      } catch (_) {
+        safeToUnlink = false;
+      }
+    }
+    if (safeToUnlink) {
+      try {
+        fsOps.unlinkSync(tempPath);
+      } catch (unlinkErr) {
+        if (unlinkErr && unlinkErr.code !== 'ENOENT') {
+          console.warn(`[KruschStateManager] Failed to unlink partial atomic temp file ${tempPath}: ${unlinkErr.message}`);
+        }
       }
     }
     throw err;
@@ -2420,6 +2436,7 @@ export class KruschStateManager {
         // Clean up remaining temp files (revalidating parent symlinks before unlinking)
         for (const item of preparedFiles) {
           if (item.tempPath) {
+            let guardOk = false;
             try {
               assertRollbackDestinationSafe({
                 canonicalBaseProject: item.canonicalProjectPath || canonicalBaseProject,
@@ -2428,16 +2445,23 @@ export class KruschStateManager {
                 fsOps,
                 allowSymlink: false
               });
-              fsOps.unlinkSync(item.tempPath);
-            } catch (cleanupErr) {
-              if (cleanupErr?.code === 'JOURNAL_PATH_ESCAPE') {
+              guardOk = true;
+            } catch (guardErr) {
+              if (guardErr?.code !== 'ENOENT') {
                 rollbackErrors.push({
                   filePath: item.diff.file_path,
-                  error: cleanupErr.message,
-                  code: cleanupErr.code
+                  error: guardErr.message,
+                  code: guardErr.code || null
                 });
-              } else if (cleanupErr?.code !== 'ENOENT') {
-                console.warn(`[KruschStateManager] Failed to unlink temp file ${item.tempPath} after apply failure: ${cleanupErr.message}`);
+              }
+            }
+            if (guardOk) {
+              try {
+                fsOps.unlinkSync(item.tempPath);
+              } catch (cleanupErr) {
+                if (cleanupErr?.code !== 'ENOENT') {
+                  console.warn(`[KruschStateManager] Failed to unlink temp file ${item.tempPath} after apply failure: ${cleanupErr.message}`);
+                }
               }
             }
             item.tempPath = null;

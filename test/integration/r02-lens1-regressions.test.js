@@ -690,6 +690,56 @@ test('R04-L1 #2 & #3: applyDiffBatch rollback preserves APPLYING on ENOENT resto
     );
     assert.equal(swappedB, true);
     assert.equal(unlinkedThroughSymlink, false, 'Must NOT unlink remaining temp file through swapped parent symlink');
+
+    // Subcase C (R05-L1 #2): EIO from lstatSync in temp cleanup guard must record rollback error, skip unlink, and preserve APPLYING
+    const taskIdEio = `r05_eio_${Date.now()}`;
+    const projC = path.join(root, 'projC');
+    fs.mkdirSync(projC, { recursive: true });
+    const realProjC = fs.realpathSync(projC);
+    fs.writeFileSync(path.join(realProjC, 'a.js'), 'BASE_A\n', 'utf8');
+    await KruschStateManager.createTask({
+      id: taskIdEio, goal: 'R05 cleanup guard EIO', projectPath: realProjC, phase: HARNESS_PHASES.APPROVAL_GATE
+    });
+    await KruschStateManager.recordVerificationRun(taskIdEio, {
+      command: 'true', exitCode: 0, stdout: 'ok', stderr: '', passed: true
+    });
+    await KruschStateManager.stageDiff(taskIdEio, {
+      filePath: 'a.js', originalContent: 'BASE_A\n', stagedContent: 'STAGED_A\n', diffPatch: 'p1', projectPath: realProjC
+    });
+    let renameFailedC = false;
+    let unlinkCalledC = false;
+    const spyFsC = {
+      ...fs,
+      renameSync: () => {
+        renameFailedC = true;
+        const err = new Error('ENOSPC on first rename');
+        err.code = 'ENOSPC';
+        throw err;
+      },
+      lstatSync: (p, ...args) => {
+        if (renameFailedC) {
+          const err = new Error('simulated EIO in cleanup guard');
+          err.code = 'EIO';
+          throw err;
+        }
+        return fs.lstatSync(p, ...args);
+      },
+      unlinkSync: (p) => {
+        if (renameFailedC) unlinkCalledC = true;
+        return fs.unlinkSync(p);
+      }
+    };
+    try {
+      await assert.rejects(
+        () => KruschStateManager.applyDiffBatch(taskIdEio, null, realProjC, { fsOps: spyFsC }),
+        (err) => err.code === 'COMPOUND_ROLLBACK_FAILED'
+      );
+      assert.equal(unlinkCalledC, false, 'Must skip unlinkSync when cleanup guard fails with EIO');
+      const jC = await query(`SELECT state FROM krusch_apply_journal WHERE task_id = $1`, [taskIdEio]);
+      assert.equal(jC.rows[0].state, 'APPLYING', 'Journal must stay APPLYING when cleanup guard throws EIO');
+    } finally {
+      await cleanupTestTasks([taskIdEio]);
+    }
   } finally {
     await cleanupTestTasks([taskIdEnoent, taskIdSwap]);
     fs.rmSync(root, { recursive: true, force: true });

@@ -746,8 +746,10 @@ test('R04-L1 #1, #4, #5: recovery guards temp cleanup against parent symlinks, e
     assert.equal(openedRollbackTemp, false, 'Must not open rollback temp when journal update rowCount is 0');
 
     // (c) Swap parent symlink AFTER write/fsync right before renameSync -> beforeRename catches it
+    //     and atomicWriteFile must NOT call unlinkSync(tempPath) after destination validation fails
     let swappedDuringFsync = false;
     let renameCalledAfterSwap = false;
+    let unlinkCalledAfterSwap = false;
     const outsideA = path.join(outside, 'a.js');
     fs.writeFileSync(outsideA, 'OUTSIDE_UNTAMPERED\n', 'utf8');
     const spyFs3 = {
@@ -763,6 +765,10 @@ test('R04-L1 #1, #4, #5: recovery guards temp cleanup against parent symlinks, e
       renameSync: (src, dst) => {
         if (swappedDuringFsync) renameCalledAfterSwap = true;
         return fs.renameSync(src, dst);
+      },
+      unlinkSync: (p) => {
+        if (swappedDuringFsync) unlinkCalledAfterSwap = true;
+        return fs.unlinkSync(p);
       }
     };
     const queryFn3 = async (sql) => {
@@ -780,6 +786,7 @@ test('R04-L1 #1, #4, #5: recovery guards temp cleanup against parent symlinks, e
     );
     assert.equal(swappedDuringFsync, true);
     assert.equal(renameCalledAfterSwap, false, 'beforeRename must block renameSync after mid-write swap');
+    assert.equal(unlinkCalledAfterSwap, false, 'atomicWriteFile must NOT unlinkSync tempPath when beforeRename throws JOURNAL_PATH_ESCAPE');
     assert.equal(fs.readFileSync(outsideA, 'utf8'), 'OUTSIDE_UNTAMPERED\n');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -810,6 +817,25 @@ test('R04-L1 #6: AST indexer preserves module-level exports after JSX closing ta
     const divSyms = KruschSymbolIndexer.extractSymbolsFromFile(divFile, 'math.js', tmp).map((s) => s.symbol_name);
     assert.ok(divSyms.includes('next'));
     assert.ok(divSyms.includes('afterPostfixDiv'), 'Postfix ++/-- followed by / must be division, not regex');
+
+    // R05-L1 #3: regex literals starting with `>` must remain regexes while JSX self-closing tags still parse
+    const regexGtFile = path.join(tmp, 'regex-gt.jsx');
+    fs.writeFileSync(regexGtFile, [
+      'function hasGt(s) { return />/g.test(s); }',
+      'function gtBacktick(s) { return />`/.test(s); }',
+      'function gtBlockStart(s) { return />\\/\\*/.test(s); }',
+      'function BoxWrap(x) { return <Box a={x} />; }',
+      'function SelfClose() { return <><br /><span>OK</span></>; }',
+      'export const afterRegexGt = 777;',
+      ''
+    ].join('\n'), 'utf8');
+    const regexGtSyms = KruschSymbolIndexer.extractSymbolsFromFile(regexGtFile, 'regex-gt.jsx', tmp).map((s) => s.symbol_name);
+    assert.ok(regexGtSyms.includes('hasGt'));
+    assert.ok(regexGtSyms.includes('gtBacktick'));
+    assert.ok(regexGtSyms.includes('gtBlockStart'));
+    assert.ok(regexGtSyms.includes('BoxWrap'));
+    assert.ok(regexGtSyms.includes('SelfClose'));
+    assert.ok(regexGtSyms.includes('afterRegexGt'), 'Regex literals beginning with > and JSX tags must preserve subsequent exports');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
