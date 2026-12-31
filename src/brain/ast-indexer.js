@@ -251,11 +251,13 @@ function scanJsLineLexicalStates(lines) {
         }
         afterDot = false;
       } else if (ch === '<') {
-        if (next === '>' && (regexAllowed || inJsxChild)) {
+        if (inJsxOpenTag) {
+          jsxTagStack.push(braceDepth);
+        } else if (next === '>' && (regexAllowed || inJsxChild)) {
           // JSX fragment opener `<>`
           jsxChildStack.push(braceDepth);
           j++;
-        } else if ((regexAllowed || inJsxOpenTag || inJsxChild) && /[a-zA-Z_$]/.test(next)) {
+        } else if ((regexAllowed || inJsxChild) && /[a-zA-Z_$]/.test(next)) {
           jsxTagStack.push(braceDepth);
         }
         regexAllowed = true;
@@ -264,7 +266,7 @@ function scanJsLineLexicalStates(lines) {
         if (inJsxOpenTag && (j === 0 || line[j - 1] !== '=')) {
           jsxTagStack.pop();
           const stillInOpenTag = jsxTagStack.length > 0 && jsxTagStack[jsxTagStack.length - 1] === braceDepth;
-          if (!stillInOpenTag) {
+          if (!stillInOpenTag && !/^\s*\(/.test(line.slice(j + 1))) {
             jsxChildStack.push(braceDepth);
           }
         }
@@ -309,9 +311,12 @@ function scanJsLineLexicalStates(lines) {
         j++;
         afterDot = false;
       } else if ('([,;:?=!~&|^+-*/%'.includes(ch)) {
+        const isStandaloneColonOrDash =
+          (ch === ':' || ch === '-') &&
+          (j === 0 || !/[a-zA-Z0-9_$]/.test(line[j - 1]) || !/[a-zA-Z0-9_$]/.test(next));
         if (
           inJsxOpenTag &&
-          ';,?)]&|+*!~^%'.includes(ch) &&
+          (';,?)]&|+*!~^%'.includes(ch) || (ch === '=' && next === '=') || isStandaloneColonOrDash) &&
           (jsxTagStack.length < 2 || jsxTagStack[jsxTagStack.length - 2] !== braceDepth)
         ) {
           jsxTagStack.pop();

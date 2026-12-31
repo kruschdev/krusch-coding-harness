@@ -830,6 +830,16 @@ test('R04-L1 #6: AST indexer preserves module-level exports after JSX closing ta
       'function View() { return <Transition in />; }',
       'function Wrap() { return <div>Hello <Fade in /> world</div>; }',
       'function GenericBox(x) { return <List<Item> a={x > 0 ? <Inner in /> : null} default />; }',
+      'function InlineObjGeneric(items) { return <List<{ id: number }> items={items} />; }',
+      'function FnGeneric(fn) { return <List<() => void> onClick={fn} />; }',
+      'function TupleGeneric(x) { return <List<[string, number]> items={x} />; }',
+      'function UnionGeneric(x) { return <List<"a" | "b"> value={x} />; }',
+      'function NestedFnGeneric(x) { return <List<Array<(n: number) => void>> value={x} />; }',
+      'function MultilineGeneric(x) {',
+      '  return <List<',
+      '    Item',
+      '  > value={x} />;',
+      '}',
       'function log(s) { if (!s) { return; } />/g.test(s); }',
       'function blockBacktick(s) {',
       '  if (s) { bar(); }',
@@ -840,7 +850,15 @@ test('R04-L1 #6: AST indexer preserves module-level exports after JSX closing ta
       '  />\\/\\*/.test(s);',
       '}',
       'const genericFn = <T,>(s: T) => (a<b ? />/g : null);',
+      'const idFn = <T>(x: T) => x;',
+      'const ternaryRegex = cond ? a<b : />`/.test(s);',
+      'type GenFn = <T>(x: T) => T;',
+      'function eqRegex(a: number, b: number, s: string) {',
+      '  const id = <T extends Foo<Bar>>(x: T) => x;',
+      '  return a<b === />[/*]/.test(s);',
+      '}',
       'export const afterRegexGt = 777;',
+      'export const afterAllGenerics = 888;',
       ''
     ].join('\n'), 'utf8');
     const regexGtSyms = KruschSymbolIndexer.extractSymbolsFromFile(regexGtFile, 'regex-gt.tsx', tmp).map((s) => s.symbol_name);
@@ -854,10 +872,18 @@ test('R04-L1 #6: AST indexer preserves module-level exports after JSX closing ta
       'View',
       'Wrap',
       'GenericBox',
+      'InlineObjGeneric',
+      'FnGeneric',
+      'TupleGeneric',
+      'UnionGeneric',
+      'NestedFnGeneric',
+      'MultilineGeneric',
       'log',
       'blockBacktick',
       'blockCommentRegex',
-      'afterRegexGt'
+      'eqRegex',
+      'afterRegexGt',
+      'afterAllGenerics'
     ]) {
       assert.ok(regexGtSyms.includes(expected), `Expected symbol ${expected} to be indexed`);
     }
