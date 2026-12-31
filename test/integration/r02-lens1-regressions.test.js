@@ -320,6 +320,266 @@ test('R02-L1 #7: concurrent applyDiffBatch equal to pool size does not deadlock 
   }
 });
 
+test('R03-L1 #4: assembleTaskContext never uses unrestricted queryText fallback for empty or non-empty scopedFiles', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r03-nofallback-'));
+  const taskId = `r03_nofallback_${Date.now()}`;
+  const tok = `UnrelatedTok${Date.now()}`;
+  try {
+    const realDir = fs.realpathSync(dir);
+    fs.writeFileSync(path.join(realDir, 'unrelated.js'), `export function ${tok}Fn() { return 1; }\n`, 'utf8');
+    fs.writeFileSync(path.join(realDir, 'scoped_empty.js'), '// comment only, zero symbols\n', 'utf8');
+    await KruschSymbolIndexer.indexProject(realDir);
+
+    await KruschStateManager.createTask({
+      id: taskId,
+      goal: 'No queryText fallback',
+      projectPath: realDir,
+      phase: HARNESS_PHASES.IMPLEMENT
+    });
+
+    // Empty scopedFiles + matching queryText must still return []
+    const emptyCtx = await KruschContextClient.assembleTaskContext(taskId, realDir, { queryText: tok });
+    assert.deepEqual(emptyCtx.scopedFiles, []);
+    assert.deepEqual(emptyCtx.symbols, []);
+
+    // Non-empty scopedFiles with zero extracted symbols + matching queryText must still return []
+    await KruschStateManager.stageDiff(taskId, {
+      filePath: 'scoped_empty.js',
+      originalContent: '// comment only, zero symbols\n',
+      stagedContent: '// updated comment only\n',
+      diffPatch: 'p',
+      projectPath: realDir
+    });
+    const scopedCtx = await KruschContextClient.assembleTaskContext(taskId, realDir, { queryText: tok });
+    assert.deepEqual(scopedCtx.scopedFiles, ['scoped_empty.js']);
+    assert.deepEqual(scopedCtx.symbols, []);
+  } finally {
+    const canonical = fs.existsSync(dir) ? fs.realpathSync(dir) : dir;
+    try { await query(`DELETE FROM krusch_code_symbols WHERE project_path = ANY($1::text[])`, [[canonical, dir]], { silent: true }); } catch (_) {}
+    await cleanupTestTasks(taskId);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R03-L1 #5: recoverInFlightApplies Case 1 defers promotion if any active journal member is REJECTED or missing', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r03-jmem-'));
+  const taskIdRej = `r03_jmem_rej_${Date.now()}`;
+  const taskIdMiss = `r03_jmem_miss_${Date.now()}`;
+  try {
+    const realDir = fs.realpathSync(dir);
+    fs.writeFileSync(path.join(realDir, 'a.js'), 'staged_a\n', 'utf8');
+    fs.writeFileSync(path.join(realDir, 'b.js'), 'staged_b\n', 'utf8');
+
+    // Subcase A: diffB is REJECTED while diffA is APPLYING and renamed
+    await KruschStateManager.createTask({
+      id: taskIdRej,
+      goal: 'Journal membership REJECTED member',
+      projectPath: realDir,
+      phase: HARNESS_PHASES.APPROVAL_GATE
+    });
+    await KruschStateManager.recordVerificationRun(taskIdRej, {
+      command: 'true',
+      exitCode: 0,
+      stdout: 'ok',
+      stderr: '',
+      passed: true
+    });
+    const d1 = await KruschStateManager.stageDiff(taskIdRej, {
+      filePath: 'a.js',
+      originalContent: 'base_a\n',
+      stagedContent: 'staged_a\n',
+      diffPatch: 'p1',
+      projectPath: realDir
+    });
+    const d2 = await KruschStateManager.stageDiff(taskIdRej, {
+      filePath: 'b.js',
+      originalContent: 'base_b\n',
+      stagedContent: 'staged_b\n',
+      diffPatch: 'p2',
+      projectPath: realDir
+    });
+    await query(`UPDATE krusch_staged_diffs SET status = 'APPLYING' WHERE id = $1`, [d1.id]);
+    await query(`UPDATE krusch_staged_diffs SET status = 'REJECTED' WHERE id = $1`, [d2.id]);
+    await query(
+      `INSERT INTO krusch_apply_journal (task_id, project_path, state, files, created_at)
+       VALUES ($1, $2, 'APPLYING', $3, NOW())`,
+      [taskIdRej, realDir, JSON.stringify([
+        {
+          diffId: d1.id, filePath: 'a.js', fullPath: path.join(realDir, 'a.js'),
+          stagedHash: sha256('staged_a\n'), originalHash: sha256('base_a\n'),
+          originalContent: 'base_a\n', diskExisted: true, wasSymlink: false
+        },
+        {
+          diffId: d2.id, filePath: 'b.js', fullPath: path.join(realDir, 'b.js'),
+          stagedHash: sha256('staged_b\n'), originalHash: sha256('base_b\n'),
+          originalContent: 'base_b\n', diskExisted: true, wasSymlink: false
+        }
+      ])]
+    );
+
+    const rejRes = await KruschStateManager.recoverInFlightApplies(realDir, { taskId: taskIdRej });
+    assert.equal(rejRes[0].outcome, 'RECOVERY_DEFERRED_INTEGRITY_ERROR');
+    assert.match(rejRes[0].error, /RECOVERY_JOURNAL_MEMBER_INELIGIBLE/);
+    assert.equal((await query(`SELECT status FROM krusch_staged_diffs WHERE id = $1`, [d1.id])).rows[0].status, 'APPLYING');
+    assert.equal((await query(`SELECT state FROM krusch_apply_journal WHERE task_id = $1`, [taskIdRej])).rows[0].state, 'APPLYING');
+
+    // Subcase B: journal references a missing diffId (use separate file c.js to avoid Subcase A APPLYING lease on a.js)
+    fs.writeFileSync(path.join(realDir, 'c.js'), 'staged_c\n', 'utf8');
+    await KruschStateManager.createTask({
+      id: taskIdMiss,
+      goal: 'Journal membership MISSING member',
+      projectPath: realDir,
+      phase: HARNESS_PHASES.APPROVAL_GATE
+    });
+    await KruschStateManager.recordVerificationRun(taskIdMiss, {
+      command: 'true',
+      exitCode: 0,
+      stdout: 'ok',
+      stderr: '',
+      passed: true
+    });
+    const m1 = await KruschStateManager.stageDiff(taskIdMiss, {
+      filePath: 'c.js',
+      originalContent: 'base_c\n',
+      stagedContent: 'staged_c\n',
+      diffPatch: 'p1',
+      projectPath: realDir
+    });
+    await query(`UPDATE krusch_staged_diffs SET status = 'APPLYING' WHERE id = $1`, [m1.id]);
+    await query(
+      `INSERT INTO krusch_apply_journal (task_id, project_path, state, files, created_at)
+       VALUES ($1, $2, 'APPLYING', $3, NOW())`,
+      [taskIdMiss, realDir, JSON.stringify([
+        {
+          diffId: m1.id, filePath: 'c.js', fullPath: path.join(realDir, 'c.js'),
+          stagedHash: sha256('staged_c\n'), originalHash: sha256('base_c\n'),
+          originalContent: 'base_c\n', diskExisted: true, wasSymlink: false
+        },
+        {
+          diffId: 999999999, filePath: 'd.js', fullPath: path.join(realDir, 'd.js'),
+          stagedHash: sha256('staged_d\n'), originalHash: sha256('base_d\n'),
+          originalContent: 'base_d\n', diskExisted: true, wasSymlink: false
+        }
+      ])]
+    );
+
+    const missRes = await KruschStateManager.recoverInFlightApplies(realDir, { taskId: taskIdMiss });
+    assert.equal(missRes[0].outcome, 'RECOVERY_DEFERRED_INTEGRITY_ERROR');
+    assert.match(missRes[0].error, /RECOVERY_JOURNAL_MEMBER_MISSING/);
+    assert.equal((await query(`SELECT status FROM krusch_staged_diffs WHERE id = $1`, [m1.id])).rows[0].status, 'APPLYING');
+    assert.equal((await query(`SELECT state FROM krusch_apply_journal WHERE task_id = $1`, [taskIdMiss])).rows[0].state, 'APPLYING');
+  } finally {
+    await cleanupTestTasks([taskIdRej, taskIdMiss]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R03-L1 #1 & #3: applyDiffBatch rollback persists reserved temp name before write and blocks parent symlink swap', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r03-applyrb-'));
+  const taskId = `r03_applyrb_${Date.now()}`;
+  try {
+    const projDir = path.join(root, 'proj');
+    const subDir = path.join(projDir, 'sub');
+    const outsideDir = path.join(root, 'outside');
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(path.join(subDir, 'a.js'), 'base_a\n', 'utf8');
+    fs.writeFileSync(path.join(subDir, 'b.js'), 'base_b\n', 'utf8');
+    fs.writeFileSync(path.join(outsideDir, 'a.js'), 'OUTSIDE_KEEP\n', 'utf8');
+    const realProj = fs.realpathSync(projDir);
+
+    await KruschStateManager.createTask({
+      id: taskId,
+      goal: 'applyDiffBatch rollback guard and temp reservation',
+      projectPath: realProj,
+      phase: HARNESS_PHASES.APPROVAL_GATE
+    });
+    await KruschStateManager.recordVerificationRun(taskId, {
+      command: 'true',
+      exitCode: 0,
+      stdout: 'ok',
+      stderr: '',
+      passed: true
+    });
+    const dA = await KruschStateManager.stageDiff(taskId, {
+      filePath: 'sub/a.js',
+      originalContent: 'base_a\n',
+      stagedContent: 'staged_a\n',
+      diffPatch: 'pa',
+      projectPath: realProj
+    });
+    await KruschStateManager.stageDiff(taskId, {
+      filePath: 'sub/b.js',
+      originalContent: 'base_b\n',
+      stagedContent: 'staged_b\n',
+      diffPatch: 'pb',
+      projectPath: realProj
+    });
+
+    let swapped = false;
+    const spyFs = {
+      ...fs,
+      renameSync: (src, dst) => {
+        if (String(dst) === path.join(realProj, 'sub/b.js')) {
+          if (!swapped) {
+            swapped = true;
+            fs.renameSync(subDir, path.join(root, 'sub_old'));
+            fs.symlinkSync(outsideDir, subDir);
+          }
+          const err = new Error('simulated ENOSPC on b.js rename');
+          err.code = 'ENOSPC';
+          throw err;
+        }
+        return fs.renameSync(src, dst);
+      }
+    };
+
+    await assert.rejects(
+      () => KruschStateManager.applyDiffBatch(taskId, null, realProj, { fsOps: spyFs }),
+      (err) => err.code === 'COMPOUND_ROLLBACK_FAILED' &&
+        Array.isArray(err.rollbackErrors) &&
+        err.rollbackErrors.some((r) => r.code === 'JOURNAL_PATH_ESCAPE')
+    );
+
+    // Reserved rollback temp name must already be durably persisted in krusch_apply_journal
+    const jRes = await query(`SELECT files FROM krusch_apply_journal WHERE task_id = $1`, [taskId]);
+    const jFiles = typeof jRes.rows[0].files === 'string' ? JSON.parse(jRes.rows[0].files) : jRes.rows[0].files;
+    const entryA = jFiles.find((e) => e.diffId === dA.id);
+    assert.ok(entryA?.rollbackTempFileName, 'rollbackTempFileName must be persisted before rollback write');
+    assert.equal(fs.readFileSync(path.join(outsideDir, 'a.js'), 'utf8'), 'OUTSIDE_KEEP\n');
+  } finally {
+    await cleanupTestTasks(taskId);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('R03-L1 #7 (Cross-lens L2 #1): getTask includes ordered events from krusch_events', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r03-getevents-'));
+  const taskId = `r03_getevents_${Date.now()}`;
+  try {
+    await KruschStateManager.createTask({
+      id: taskId,
+      goal: 'getTask events check',
+      projectPath: dir,
+      phase: HARNESS_PHASES.PLAN
+    });
+    await KruschStateManager.recordEvent(taskId, null, 'custom_first', { seq: 1 });
+    await KruschStateManager.recordEvent(taskId, null, 'custom_second', { seq: 2 });
+
+    const task = await KruschStateManager.getTask(taskId);
+    assert.ok(Array.isArray(task.events), 'getTask must return an events array');
+    assert.deepEqual(
+      task.events.map((e) => e.event_type),
+      ['custom_first', 'custom_second']
+    );
+    assert.equal(task.events[0].payload.seq, 1);
+    assert.equal(task.events[1].payload.seq, 2);
+  } finally {
+    await cleanupTestTasks(taskId);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test.after(async () => {
   await pool.end();
 });

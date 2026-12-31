@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
   cleanOrphanedTempFiles,
+  canonicalizePaths,
   KruschStateManager
 } from '../../src/brain/state-manager.js';
 import { KruschSymbolIndexer } from '../../src/brain/ast-indexer.js';
@@ -315,6 +316,327 @@ test('R02-L1 #8: stageDiff propagates diff_restaged event failure instead of swa
   } finally {
     await pool.end();
     if (!wasEphemeral) disableEphemeralMode();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('R03-L1 #2: cleanOrphanedTempFiles treats explicit empty [] and Set() as zero-deletion ownership mode', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r03-emptyown-'));
+  try {
+    const target = path.join(tmp, 'a.js');
+    const strictTmp = path.join(tmp, '.a.js.krusch-tmp-1700000000000-0123abcd');
+    const strictAtomic = path.join(tmp, '.a.js.krusch-atomic-tmp-1700000000001-deadbeef');
+    fs.writeFileSync(target, 'ok\n', 'utf8');
+    fs.writeFileSync(strictTmp, 'tmp\n', 'utf8');
+    fs.writeFileSync(strictAtomic, 'atomic\n', 'utf8');
+
+    cleanOrphanedTempFiles(target, fs, { ownedTempNames: [] });
+    assert.equal(fs.existsSync(strictTmp), true, 'empty array must permit zero deletions');
+    assert.equal(fs.existsSync(strictAtomic), true, 'empty array must permit zero deletions');
+
+    cleanOrphanedTempFiles(target, fs, { ownedTempNames: new Set() });
+    assert.equal(fs.existsSync(strictTmp), true, 'empty Set must permit zero deletions');
+    assert.equal(fs.existsSync(strictAtomic), true, 'empty Set must permit zero deletions');
+
+    // Explicit null/undefined retains legacy grammar cleanup
+    cleanOrphanedTempFiles(target, fs, { ownedTempNames: null });
+    assert.equal(fs.existsSync(strictTmp), false);
+    assert.equal(fs.existsSync(strictAtomic), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('R03-L1 #1: recoverInFlightApplies rejects parent-directory symlink swaps during rollback with JOURNAL_PATH_ESCAPE', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r03-parentswap-'));
+  try {
+    const projDir = path.join(root, 'proj');
+    const realSub = path.join(projDir, 'sub');
+    const outsideDir = path.join(root, 'outside');
+    fs.mkdirSync(realSub, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    const realA = path.join(realSub, 'a.js');
+    const realB = path.join(realSub, 'b.js');
+    const outsideA = path.join(outsideDir, 'a.js');
+    fs.writeFileSync(realA, 'STAGED_A\n', 'utf8');
+    fs.writeFileSync(realB, 'BASE_B\n', 'utf8');
+    fs.writeFileSync(outsideA, 'OUTSIDE_SECRET\n', 'utf8');
+
+    const realProj = fs.realpathSync(projDir);
+    const diffA = {
+      id: 101,
+      task_id: 'task_pswap',
+      project_path: realProj,
+      file_path: 'sub/a.js',
+      status: 'APPLYING',
+      sha256_hash: sha256('STAGED_A\n'),
+      original_sha256: sha256('BASE_A\n'),
+      original_content: 'BASE_A\n',
+      staged_content: 'STAGED_A\n'
+    };
+    const diffB = {
+      id: 102,
+      task_id: 'task_pswap',
+      project_path: realProj,
+      file_path: 'sub/b.js',
+      status: 'APPLYING',
+      sha256_hash: sha256('STAGED_B\n'),
+      original_sha256: sha256('BASE_B\n'),
+      original_content: 'BASE_B\n',
+      staged_content: 'STAGED_B\n'
+    };
+    const journalRow = {
+      id: 200,
+      task_id: 'task_pswap',
+      project_path: realProj,
+      state: 'APPLYING',
+      files: JSON.stringify([
+        {
+          diffId: 101,
+          filePath: 'sub/a.js',
+          fullPath: path.join(realProj, 'sub/a.js'),
+          stagedHash: sha256('STAGED_A\n'),
+          originalHash: sha256('BASE_A\n'),
+          originalContent: 'BASE_A\n',
+          diskExisted: true,
+          wasSymlink: false
+        },
+        {
+          diffId: 102,
+          filePath: 'sub/b.js',
+          fullPath: path.join(realProj, 'sub/b.js'),
+          stagedHash: sha256('STAGED_B\n'),
+          originalHash: sha256('BASE_B\n'),
+          originalContent: 'BASE_B\n',
+          diskExisted: true,
+          wasSymlink: false
+        }
+      ])
+    };
+
+    let swapped = false;
+    let outsideMutated = false;
+    const spyFs = {
+      ...fs,
+      readFileSync: (p, ...args) => {
+        const res = fs.readFileSync(p, ...args);
+        // Swap parent directory right after inspecting b.js (just before rollback reads a.js)
+        if (!swapped && String(p) === path.join(realProj, 'sub/b.js')) {
+          swapped = true;
+          fs.renameSync(realSub, path.join(root, 'sub_old'));
+          fs.symlinkSync(outsideDir, realSub);
+        }
+        return res;
+      },
+      openSync: (p, ...args) => {
+        if (String(p).includes('outside')) outsideMutated = true;
+        return fs.openSync(p, ...args);
+      },
+      renameSync: (src, dst) => {
+        if (String(dst).includes('outside')) outsideMutated = true;
+        return fs.renameSync(src, dst);
+      }
+    };
+
+    const queryFn = async (sql) => {
+      if (sql.includes('FROM krusch_apply_journal')) return { rows: [journalRow] };
+      if (sql.includes('FROM krusch_staged_diffs')) return { rows: [diffA, diffB] };
+      return { rows: [] };
+    };
+
+    await assert.rejects(
+      () => KruschStateManager.recoverInFlightApplies(realProj, {
+        taskId: 'task_pswap',
+        queryFn,
+        withTransactionFn: async (cb) => cb({ query: queryFn }),
+        fsOps: spyFs
+      }),
+      (err) => err.code === 'JOURNAL_PATH_ESCAPE'
+    );
+    assert.equal(swapped, true);
+    assert.equal(outsideMutated, false);
+    assert.equal(fs.readFileSync(outsideA, 'utf8'), 'OUTSIDE_SECRET\n');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('R03-L1 #3: recoverInFlightApplies persists reserved rollback temp filename BEFORE openSync creates it', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r03-rbreserve-'));
+  try {
+    const realProj = fs.realpathSync(dir);
+    fs.writeFileSync(path.join(realProj, 'a.js'), 'STAGED_A\n', 'utf8');
+    fs.writeFileSync(path.join(realProj, 'b.js'), 'BASE_B\n', 'utf8');
+
+    const diffA = {
+      id: 301,
+      task_id: 'task_rbres',
+      project_path: realProj,
+      file_path: 'a.js',
+      status: 'APPLYING',
+      sha256_hash: sha256('STAGED_A\n'),
+      original_sha256: sha256('BASE_A\n'),
+      original_content: 'BASE_A\n',
+      staged_content: 'STAGED_A\n'
+    };
+    const diffB = {
+      id: 302,
+      task_id: 'task_rbres',
+      project_path: realProj,
+      file_path: 'b.js',
+      status: 'APPLYING',
+      sha256_hash: sha256('STAGED_B\n'),
+      original_sha256: sha256('BASE_B\n'),
+      original_content: 'BASE_B\n',
+      staged_content: 'STAGED_B\n'
+    };
+    const journalRow = {
+      id: 400,
+      task_id: 'task_rbres',
+      project_path: realProj,
+      state: 'APPLYING',
+      files: JSON.stringify([
+        {
+          diffId: 301,
+          filePath: 'a.js',
+          fullPath: path.join(realProj, 'a.js'),
+          stagedHash: sha256('STAGED_A\n'),
+          originalHash: sha256('BASE_A\n'),
+          originalContent: 'BASE_A\n',
+          diskExisted: true,
+          wasSymlink: false
+        },
+        {
+          diffId: 302,
+          filePath: 'b.js',
+          fullPath: path.join(realProj, 'b.js'),
+          stagedHash: sha256('STAGED_B\n'),
+          originalHash: sha256('BASE_B\n'),
+          originalContent: 'BASE_B\n',
+          diskExisted: true,
+          wasSymlink: false
+        }
+      ])
+    };
+
+    const timeline = [];
+    let persistedName = null;
+    let openedTempName = null;
+
+    const queryFn = async (sql, params) => {
+      if (sql.includes('UPDATE krusch_apply_journal SET files')) {
+        const parsed = JSON.parse(params[0]);
+        const entryA = parsed.find((e) => e.diffId === 301);
+        persistedName = entryA?.rollbackTempFileName || null;
+        timeline.push({ op: 'persist_journal', name: persistedName });
+        return { rows: [] };
+      }
+      if (sql.includes('FROM krusch_apply_journal')) return { rows: [journalRow] };
+      if (sql.includes('FROM krusch_staged_diffs')) return { rows: [diffA, diffB] };
+      return { rows: [] };
+    };
+
+    const spyFs = {
+      ...fs,
+      openSync: (p, mode, ...args) => {
+        const base = path.basename(String(p));
+        if (base.includes('.krusch-atomic-tmp-')) {
+          openedTempName = base;
+          timeline.push({ op: 'open_temp', name: base });
+        }
+        return fs.openSync(p, mode, ...args);
+      }
+    };
+
+    const res = await KruschStateManager.recoverInFlightApplies(realProj, {
+      taskId: 'task_rbres',
+      queryFn,
+      withTransactionFn: async (cb) => cb({ query: queryFn }),
+      fsOps: spyFs
+    });
+    assert.ok(res.every((r) => r.outcome === 'BATCH_ROLLBACK_REVERTED_TO_PENDING'));
+    assert.ok(persistedName, 'rollbackTempFileName must be persisted');
+    assert.equal(openedTempName, persistedName, 'atomicWriteFile must reuse the preallocated journaled filename');
+    assert.deepEqual(
+      timeline.map((e) => e.op),
+      ['persist_journal', 'open_temp'],
+      'journal persistence must strictly precede temp file creation'
+    );
+    assert.equal(fs.readFileSync(path.join(realProj, 'a.js'), 'utf8'), 'BASE_A\n');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R03-L1 #6: AST indexer regex literal scanning prevents lexical desync and preserves key repo symbols', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r03-regex-'));
+  try {
+    const file = path.join(tmp, 'regex_lex.js');
+    fs.writeFileSync(
+      file,
+      [
+        'export const quoteInRegex = `"${"x".replace(/"/g, \'""\')}"`;',
+        'export function splitCmd(s) {',
+        '  const parts = s.split(/(?:&&|\\|\\||[;|&()\\n`])/);',
+        '  const tricky = /["\'`{}/*\\]]\\/test/gi;',
+        '  const ratio = parts.length / 2;',
+        '  const divThenRegex = ratio / /abc/.source.length;',
+        '  const unindentedLocalAfterRegex = 1;',
+        '  return divThenRegex + unindentedLocalAfterRegex + tricky.source.length;',
+        '}',
+        'export const afterRegex = 123;',
+        ''
+      ].join('\n'),
+      'utf8'
+    );
+
+    const syms = KruschSymbolIndexer.extractSymbolsFromFile(file, 'regex_lex.js', tmp);
+    const names = syms.map((s) => s.symbol_name);
+    assert.ok(names.includes('quoteInRegex'));
+    assert.ok(names.includes('splitCmd'));
+    assert.ok(names.includes('afterRegex'));
+    assert.equal(names.includes('unindentedLocalAfterRegex'), false, 'local after regex/division must remain scoped');
+
+    // Real repository checks requested by Astra #6 + Carbon #1
+    const toolsFile = path.resolve('src/tools/index.js');
+    const toolsSyms = KruschSymbolIndexer.extractSymbolsFromFile(toolsFile, 'src/tools/index.js', process.cwd());
+    assert.ok(
+      toolsSyms.some((s) => s.symbol_type === 'class' && s.symbol_name === 'KruschTools'),
+      'export class KruschTools must be extracted from src/tools/index.js'
+    );
+
+    const floorFile = path.resolve('src/approvals/policy-floor.js');
+    const floorSyms = KruschSymbolIndexer.extractSymbolsFromFile(floorFile, 'src/approvals/policy-floor.js', process.cwd());
+    assert.ok(
+      floorSyms.some((s) => s.symbol_type === 'constant' && s.symbol_name === 'KRUSCH_HARDLINE_FLOOR_RULES'),
+      'export const KRUSCH_HARDLINE_FLOOR_RULES must be extracted from src/approvals/policy-floor.js'
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('R03-L1 #7 (Cross-lens L2 #6): canonicalizePaths allows double-dot filenames while rejecting parent traversal', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r03-dots-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, '..notes.txt'), 'ok\n', 'utf8');
+    fs.writeFileSync(path.join(tmp, 'sub', '..draft.md'), 'ok\n', 'utf8');
+
+    const rootDot = canonicalizePaths(tmp, '..notes.txt');
+    assert.equal(rootDot.filePath, '..notes.txt');
+
+    const nestedDot = canonicalizePaths(tmp, 'sub/..draft.md');
+    assert.equal(nestedDot.filePath, 'sub/..draft.md');
+
+    const missingDot = canonicalizePaths(tmp, '..future.txt');
+    assert.equal(missingDot.filePath, '..future.txt');
+
+    assert.throws(() => canonicalizePaths(tmp, '..'), /traverses outside project root/);
+    assert.throws(() => canonicalizePaths(tmp, '../escape.txt'), /traverses outside project root/);
+    assert.throws(() => canonicalizePaths(tmp, 'sub/../../escape.txt'), /traverses outside project root/);
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

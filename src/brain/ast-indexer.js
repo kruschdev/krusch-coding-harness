@@ -44,9 +44,28 @@ async function acquireAdvisoryXactLock(client, namespace, scopeA, scopeB) {
   }
 }
 
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return',
+  'case',
+  'throw',
+  'delete',
+  'void',
+  'typeof',
+  'yield',
+  'await',
+  'in',
+  'instanceof',
+  'new',
+  'of',
+  'do',
+  'else',
+  'export',
+  'default'
+]);
+
 /**
- * Scan JS/TS lines with lightweight lexical state (string, template literal, and comment-aware)
- * returning brace depth and comment/template status at the start of each line.
+ * Scan JS/TS lines with lightweight lexical state (string, template literal, regex literal,
+ * and comment-aware) returning brace depth and comment/template status at the start of each line.
  */
 function scanJsLineLexicalStates(lines) {
   const states = [];
@@ -55,6 +74,8 @@ function scanJsLineLexicalStates(lines) {
   let inSingleQuote = false;
   let inDoubleQuote = false;
   let inTemplate = false;
+  let regexAllowed = true;
+  let afterDot = false;
   const templateStack = [];
 
   for (let i = 0; i < lines.length; i++) {
@@ -67,6 +88,8 @@ function scanJsLineLexicalStates(lines) {
     });
 
     let escaped = false;
+    let inRegex = false;
+    let inRegexCharClass = false;
     for (let j = 0; j < line.length; j++) {
       const ch = line[j];
       const next = j + 1 < line.length ? line[j + 1] : '';
@@ -86,6 +109,8 @@ function scanJsLineLexicalStates(lines) {
           escaped = true;
         } else if (ch === "'") {
           inSingleQuote = false;
+          regexAllowed = false;
+          afterDot = false;
         }
         continue;
       }
@@ -97,6 +122,30 @@ function scanJsLineLexicalStates(lines) {
           escaped = true;
         } else if (ch === '"') {
           inDoubleQuote = false;
+          regexAllowed = false;
+          afterDot = false;
+        }
+        continue;
+      }
+
+      if (inRegex) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (inRegexCharClass) {
+          if (ch === ']') {
+            inRegexCharClass = false;
+          }
+        } else if (ch === '[') {
+          inRegexCharClass = true;
+        } else if (ch === '/') {
+          inRegex = false;
+          while (j + 1 < line.length && /[a-zA-Z]/.test(line[j + 1])) {
+            j++;
+          }
+          regexAllowed = false;
+          afterDot = false;
         }
         continue;
       }
@@ -108,16 +157,23 @@ function scanJsLineLexicalStates(lines) {
           escaped = true;
         } else if (ch === '`') {
           inTemplate = false;
+          regexAllowed = false;
+          afterDot = false;
         } else if (ch === '$' && next === '{') {
           templateStack.push(braceDepth);
           braceDepth++;
           inTemplate = false;
+          regexAllowed = true;
+          afterDot = false;
           j++;
         }
         continue;
       }
 
       // Normal code or template expression
+      if (ch === ' ' || ch === '\t' || ch === '\r') {
+        continue;
+      }
       if (ch === '/' && next === '/') {
         break;
       }
@@ -126,20 +182,32 @@ function scanJsLineLexicalStates(lines) {
         j++;
         continue;
       }
+      if (ch === '/' && regexAllowed) {
+        inRegex = true;
+        inRegexCharClass = false;
+        escaped = false;
+        afterDot = false;
+        continue;
+      }
       if (ch === "'") {
         inSingleQuote = true;
+        afterDot = false;
         continue;
       }
       if (ch === '"') {
         inDoubleQuote = true;
+        afterDot = false;
         continue;
       }
       if (ch === '`') {
         inTemplate = true;
+        afterDot = false;
         continue;
       }
       if (ch === '{') {
         braceDepth++;
+        regexAllowed = true;
+        afterDot = false;
       } else if (ch === '}') {
         if (templateStack.length > 0 && braceDepth - 1 === templateStack[templateStack.length - 1]) {
           templateStack.pop();
@@ -147,7 +215,41 @@ function scanJsLineLexicalStates(lines) {
           inTemplate = true;
         } else {
           braceDepth = Math.max(0, braceDepth - 1);
+          regexAllowed = true;
         }
+        afterDot = false;
+      } else if (ch === '.') {
+        if (next === '.' && line[j + 2] === '.') {
+          j += 2;
+          regexAllowed = true;
+          afterDot = false;
+        } else {
+          regexAllowed = false;
+          afterDot = true;
+        }
+      } else if (/[a-zA-Z_$]/.test(ch)) {
+        let end = j;
+        while (end + 1 < line.length && /[a-zA-Z0-9_$]/.test(line[end + 1])) {
+          end++;
+        }
+        const word = line.slice(j, end + 1);
+        regexAllowed = !afterDot && REGEX_PRECEDING_KEYWORDS.has(word);
+        afterDot = false;
+        j = end;
+      } else if (/[0-9]/.test(ch)) {
+        while (j + 1 < line.length && /[0-9a-zA-Z_.]/.test(line[j + 1])) {
+          j++;
+        }
+        regexAllowed = false;
+        afterDot = false;
+      } else if (ch === ')' || ch === ']') {
+        regexAllowed = false;
+        afterDot = false;
+      } else if ('([,;:?=!~&|^+-*/%<>'.includes(ch)) {
+        regexAllowed = true;
+        afterDot = false;
+      } else {
+        afterDot = false;
       }
     }
 

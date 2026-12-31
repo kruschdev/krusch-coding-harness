@@ -177,12 +177,7 @@ export class KruschContextClient {
     }
 
     const scopeOpts = { projectPath: canonicalRoot, global: Boolean(options.global) };
-
-    // Fallback if no task symbols yet
-    if (symbols.length === 0 && options.queryText) {
-      symbols = await KruschContextClient.searchCodeSymbols(options.queryText, 10, scopeOpts);
-    }
-
+    // Never fall back to unrestricted project-wide symbol search when task symbols are empty.
     const recentMemories = await KruschContextClient.getRecentMemories(5, scopeOpts);
     const formattedSymbols = KruschContextClient.formatSymbols(symbols);
 

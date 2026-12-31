@@ -77,6 +77,16 @@ async function scopedWithTransaction(callback) {
   }
 }
 
+function isParentTraversal(relPath) {
+  return relPath === '..' || relPath.startsWith(`..${path.sep}`) || relPath.startsWith('../');
+}
+
+function throwJournalPathEscape(message) {
+  const err = new Error(message.startsWith('JOURNAL_PATH_ESCAPE:') ? message : `JOURNAL_PATH_ESCAPE: ${message}`);
+  err.code = 'JOURNAL_PATH_ESCAPE';
+  throw err;
+}
+
 function assertNotUnexpectedSymlink(targetPath, fsOps = fs, allowSymlink = false) {
   if (allowSymlink || typeof fsOps.lstatSync !== 'function') return;
   let lstat = null;
@@ -87,12 +97,87 @@ function assertNotUnexpectedSymlink(targetPath, fsOps = fs, allowSymlink = false
     throw err;
   }
   if (lstat && lstat.isSymbolicLink()) {
-    const err = new Error(
-      `JOURNAL_PATH_ESCAPE: target path '${targetPath}' is a symbolic link and cannot be recovered safely.`
+    throwJournalPathEscape(
+      `target path '${targetPath}' is a symbolic link and cannot be recovered safely.`
     );
-    err.code = 'JOURNAL_PATH_ESCAPE';
-    throw err;
   }
+}
+
+function assertRollbackDestinationSafe({
+  canonicalBaseProject,
+  relPath,
+  expectedFullPath,
+  fsOps = fs,
+  allowSymlink = false
+}) {
+  const normalizedExpected = path.resolve(expectedFullPath).split(path.sep).join('/');
+  if (!canonicalBaseProject || !relPath) {
+    assertNotUnexpectedSymlink(expectedFullPath, fsOps, allowSymlink);
+    return;
+  }
+
+  const normalizedBase = path.resolve(canonicalBaseProject).split(path.sep).join('/');
+  const lexicalFull = path.isAbsolute(relPath)
+    ? path.resolve(relPath)
+    : path.resolve(canonicalBaseProject, relPath);
+  const normalizedLexical = lexicalFull.split(path.sep).join('/');
+  const relFromBase = path.relative(canonicalBaseProject, lexicalFull);
+
+  if (isParentTraversal(relFromBase) || path.isAbsolute(relFromBase)) {
+    throwJournalPathEscape(
+      `rollback target '${relPath}' traverses outside project root '${canonicalBaseProject}'.`
+    );
+  }
+  if (normalizedLexical !== normalizedExpected) {
+    throwJournalPathEscape(
+      `lexical rollback target '${lexicalFull}' does not match expected destination '${expectedFullPath}'.`
+    );
+  }
+
+  // Walk every ancestor directory under canonicalBaseProject (and the leaf unless allowSymlink)
+  if (typeof fsOps.lstatSync === 'function' && relFromBase.length > 0) {
+    const segments = relFromBase.split(path.sep).filter(Boolean);
+    let current = path.resolve(canonicalBaseProject);
+    for (let i = 0; i < segments.length; i++) {
+      current = path.join(current, segments[i]);
+      const isLeaf = i === segments.length - 1;
+      let lstat = null;
+      try {
+        lstat = fsOps.lstatSync(current, { throwIfNoEntry: false });
+      } catch (err) {
+        if (err && err.code === 'ENOENT') continue;
+        throw err;
+      }
+      if (lstat && lstat.isSymbolicLink()) {
+        if (isLeaf && allowSymlink) continue;
+        throwJournalPathEscape(
+          isLeaf
+            ? `target path '${current}' is a symbolic link and cannot be recovered safely.`
+            : `ancestor directory '${current}' is a symbolic link and cannot be recovered safely.`
+        );
+      }
+    }
+  }
+
+  let canonical;
+  try {
+    canonical = canonicalizePaths(canonicalBaseProject, relPath);
+  } catch (canonErr) {
+    throwJournalPathEscape(
+      `canonical revalidation failed for '${relPath}' under '${canonicalBaseProject}': ${canonErr.message}`
+    );
+  }
+  const canonicalFullPath = path.resolve(canonical.projectPath, canonical.filePath).split(path.sep).join('/');
+  if ((canonical.projectPath !== normalizedBase || canonicalFullPath !== normalizedExpected) && !allowSymlink) {
+    throwJournalPathEscape(
+      `canonical rollback target '${canonicalFullPath}' does not match expected destination '${expectedFullPath}'.`
+    );
+  }
+}
+
+function allocateAtomicTempFileName(targetPath) {
+  const randSuffix = crypto.randomBytes(4).toString('hex');
+  return `.${path.basename(targetPath)}.krusch-atomic-tmp-${Date.now()}-${randSuffix}`;
 }
 
 function escapeRegExp(str) {
@@ -297,8 +382,9 @@ export function cleanOrphanedTempFiles(fullPath, fsOps = fs, { throwOnIoError = 
   const escapedBase = escapeRegExp(baseName);
   const legacyOwnedPattern = new RegExp(`^\\.${escapedBase}\\.krusch-(?:tmp|atomic-tmp)-\\d+-[a-f0-9]+$`);
 
+  const hasExplicitOwnership = ownedTempNames != null;
   const ownedSet = new Set();
-  if (ownedTempNames) {
+  if (hasExplicitOwnership) {
     for (const rawName of ownedTempNames) {
       if (typeof rawName === 'string' && rawName.length > 0 && path.basename(rawName) === rawName && !rawName.includes('/') && !rawName.includes('\\')) {
         ownedSet.add(rawName);
@@ -311,7 +397,7 @@ export function cleanOrphanedTempFiles(fullPath, fsOps = fs, { throwOnIoError = 
     for (const entry of entries) {
       const file = typeof entry === 'string' ? entry : entry?.name;
       if (!file) continue;
-      const shouldDelete = ownedSet.size > 0
+      const shouldDelete = hasExplicitOwnership
         ? ownedSet.has(file)
         : legacyOwnedPattern.test(file);
       if (shouldDelete) {
@@ -344,8 +430,13 @@ export function atomicWriteFile(targetPath, content, fsOps = fs, options = {}) {
   const targetMode = (options && typeof options.mode === 'number')
     ? (options.mode & 0o7777)
     : readFileModeIfExists(targetPath, fsOps);
-  const randSuffix = crypto.randomBytes(4).toString('hex');
-  const tempFileName = `.${path.basename(targetPath)}.krusch-atomic-tmp-${Date.now()}-${randSuffix}`;
+  const tempFileName = (typeof options?.tempFileName === 'string' &&
+    options.tempFileName.length > 0 &&
+    path.basename(options.tempFileName) === options.tempFileName &&
+    !options.tempFileName.includes('/') &&
+    !options.tempFileName.includes('\\'))
+    ? options.tempFileName
+    : allocateAtomicTempFileName(targetPath);
   const tempPath = path.resolve(targetDir, tempFileName);
   if (typeof options?.onTempCreated === 'function') {
     options.onTempCreated(tempFileName);
@@ -455,7 +546,7 @@ export function canonicalizePaths(projectPath, filePath) {
   }
 
   let relativeFilePath = path.relative(resolvedProject, absoluteFilePath);
-  if (relativeFilePath.startsWith('..') || path.isAbsolute(relativeFilePath)) {
+  if (isParentTraversal(relativeFilePath) || path.isAbsolute(relativeFilePath)) {
     throw new Error(`Invalid path: path '${filePath}' traverses outside project root '${resolvedProject}'`);
   }
 
@@ -565,10 +656,36 @@ function validateBasePreimagesForRollback(items) {
   }
 }
 
+function reserveRollbackTempNamesForItems(items) {
+  const reserved = new Map();
+  for (const item of items) {
+    if (!item.isRenamed || !(item.originalHash || item.existedAtStage)) continue;
+    const tempFileName = allocateAtomicTempFileName(item.fullPath);
+    item.reservedRollbackTempFileName = tempFileName;
+    if (!item.rollbackTempNames) item.rollbackTempNames = [];
+    item.rollbackTempNames.push(tempFileName);
+    if (item.ownedTempNames instanceof Set) {
+      item.ownedTempNames.add(tempFileName);
+    }
+    if (!reserved.has(item.diff.id)) {
+      reserved.set(item.diff.id, []);
+    }
+    reserved.get(item.diff.id).push(tempFileName);
+  }
+  return reserved;
+}
+
 function rollbackRenamedDiskItems(items, fsOps, options = {}) {
   for (const item of items) {
     if (!item.isRenamed) continue;
-    assertNotUnexpectedSymlink(item.fullPath, fsOps, Boolean(item.journalEntry?.wasSymlink));
+    const destGuard = {
+      canonicalBaseProject: item.canonicalProjectPath || item.diff?.project_path || null,
+      relPath: item.relativeFilePath || item.diff?.file_path || null,
+      expectedFullPath: item.fullPath,
+      fsOps,
+      allowSymlink: Boolean(item.journalEntry?.wasSymlink)
+    };
+    assertRollbackDestinationSafe(destGuard);
     const { exists: curExists, content: curContent } = readTextIfExists(item.fullPath, fsOps);
     const curHash = curExists
       ? crypto.createHash('sha256').update(curContent).digest('hex')
@@ -594,9 +711,12 @@ function rollbackRenamedDiskItems(items, fsOps, options = {}) {
         : (typeof item.journalEntry?.originalMode === 'number' ? item.journalEntry.originalMode : undefined);
       const writeOpts = {
         ...(mode !== undefined ? { mode } : {}),
+        ...(item.reservedRollbackTempFileName ? { tempFileName: item.reservedRollbackTempFileName } : {}),
         onTempCreated: (tempFileName) => {
           if (!item.rollbackTempNames) item.rollbackTempNames = [];
-          item.rollbackTempNames.push(tempFileName);
+          if (!item.rollbackTempNames.includes(tempFileName)) {
+            item.rollbackTempNames.push(tempFileName);
+          }
           if (item.ownedTempNames instanceof Set) {
             item.ownedTempNames.add(tempFileName);
           }
@@ -605,8 +725,10 @@ function rollbackRenamedDiskItems(items, fsOps, options = {}) {
           }
         }
       };
+      assertRollbackDestinationSafe(destGuard);
       atomicWriteFile(item.fullPath, item.originalContent ?? '', fsOps, writeOpts);
     } else {
+      assertRollbackDestinationSafe(destGuard);
       const unlinked = unlinkIfExists(item.fullPath, fsOps);
       if (unlinked) {
         fsyncDirectory(path.dirname(item.fullPath), fsOps);
@@ -615,7 +737,7 @@ function rollbackRenamedDiskItems(items, fsOps, options = {}) {
   }
 }
 
-async function persistRollbackTempNamesToJournals(queryFn, taskId, journalRows, recordedByDiffId) {
+async function persistRollbackTempNamesToJournals(queryFn, taskId, journalRows, recordedByDiffId, { throwOnError = false } = {}) {
   if (!recordedByDiffId || recordedByDiffId.size === 0) return;
   for (const jRow of (journalRows || [])) {
     const entries = parseJournalFiles(jRow.files);
@@ -639,7 +761,9 @@ async function persistRollbackTempNamesToJournals(queryFn, taskId, journalRows, 
           `UPDATE krusch_apply_journal SET files = $1 WHERE id = $2 AND task_id = $3`,
           [JSON.stringify(updatedEntries), jRow.id, taskId]
         );
+        jRow.files = updatedEntries;
       } catch (err) {
+        if (throwOnError) throw err;
         console.warn(`[KruschStateManager] Failed persisting rollback temp names to journal ${jRow.id}: ${err.message}`);
       }
     }
@@ -733,6 +857,7 @@ export class KruschStateManager {
 
     const task = taskRes.rows[0];
     const turnsRes = await scopedQuery('SELECT * FROM krusch_turns WHERE task_id = $1 ORDER BY turn_number ASC', [taskId]);
+    const eventsRes = await scopedQuery('SELECT * FROM krusch_events WHERE task_id = $1 ORDER BY id ASC', [taskId]);
     const diffsRes = await scopedQuery('SELECT * FROM krusch_staged_diffs WHERE task_id = $1 ORDER BY id ASC', [taskId]);
     const approvalsRes = await scopedQuery('SELECT * FROM krusch_approvals WHERE task_id = $1 ORDER BY id ASC', [taskId]);
     const verifRes = await scopedQuery('SELECT * FROM krusch_verification_runs WHERE task_id = $1 ORDER BY id DESC, created_at DESC', [taskId]);
@@ -740,6 +865,7 @@ export class KruschStateManager {
     return {
       ...task,
       turns: turnsRes.rows,
+      events: eventsRes.rows,
       stagedDiffs: diffsRes.rows,
       approvals: approvalsRes.rows,
       verifications: verifRes.rows,
@@ -1186,6 +1312,7 @@ export class KruschStateManager {
         const ownedTempNamesByDiffId = new Map();
         const missingDiffIds = new Set();
         const journalDiffIdsByRowId = new Map();
+        const journalDiffIds = new Set();
 
         for (const journalRow of taskJournalRes.rows) {
           const entries = parseJournalFiles(journalRow.files);
@@ -1195,6 +1322,7 @@ export class KruschStateManager {
               const idNum = Number(entry.diffId);
               if (Number.isInteger(idNum)) {
                 rowDiffIds.push(idNum);
+                journalDiffIds.add(idNum);
                 journalEntryByDiffId.set(idNum, entry);
                 if (entry.tempFileName) {
                   if (!ownedTempNamesByDiffId.has(idNum)) {
@@ -1271,26 +1399,29 @@ export class KruschStateManager {
               ? path.resolve(diff.file_path)
               : path.resolve(canonicalTarget.projectPath, diff.file_path);
 
-            // Guard against target becoming a symlink after stage/apply
+            // Guard against target or any ancestor directory becoming a symlink after stage/apply
             assertNotUnexpectedSymlink(lexicalTargetPath, fsOps, Boolean(journalEntry?.wasSymlink));
             if (lexicalTargetPath.split(path.sep).join('/') !== authoritativeFullPath.split(path.sep).join('/') && !journalEntry?.wasSymlink) {
-              const escErr = new Error(
-                `JOURNAL_PATH_ESCAPE: target path '${lexicalTargetPath}' changed identity to '${authoritativeFullPath}'.`
+              throwJournalPathEscape(
+                `target path '${lexicalTargetPath}' changed identity to '${authoritativeFullPath}'.`
               );
-              escErr.code = 'JOURNAL_PATH_ESCAPE';
-              throw escErr;
             }
+            assertRollbackDestinationSafe({
+              canonicalBaseProject: canonicalTarget.projectPath,
+              relPath: canonicalTarget.filePath,
+              expectedFullPath: authoritativeFullPath,
+              fsOps,
+              allowSymlink: Boolean(journalEntry?.wasSymlink)
+            });
 
             if (journalEntry?.fullPath) {
               // Compare lexically/directly against the originally journaled fullPath without re-running realpathSync
               const journalFullPath = path.resolve(String(journalEntry.fullPath));
               const relJournal = path.relative(canonicalTarget.projectPath, journalFullPath);
-              if (relJournal.startsWith('..') || path.isAbsolute(relJournal)) {
-                const escErr = new Error(
-                  `JOURNAL_PATH_ESCAPE: journal fullPath '${journalEntry.fullPath}' traverses outside project root '${canonicalTarget.projectPath}'.`
+              if (isParentTraversal(relJournal) || path.isAbsolute(relJournal)) {
+                throwJournalPathEscape(
+                  `journal fullPath '${journalEntry.fullPath}' traverses outside project root '${canonicalTarget.projectPath}'.`
                 );
-                escErr.code = 'JOURNAL_PATH_ESCAPE';
-                throw escErr;
               }
               const normalizedJournalFullPath = journalFullPath.split(path.sep).join('/');
               const normalizedAuthoritative = authoritativeFullPath.split(path.sep).join('/');
@@ -1326,6 +1457,8 @@ export class KruschStateManager {
               originalHash,
               originalContent,
               existedAtStage,
+              canonicalProjectPath: canonicalTarget.projectPath,
+              relativeFilePath: canonicalTarget.filePath,
               fullPath: authoritativeFullPath,
               diskExists,
               diskHash,
@@ -1387,17 +1520,20 @@ export class KruschStateManager {
           // First roll back any verified renamed files so partial renames are never stranded,
           // while preserving drifted files untouched and marking them REJECTED.
           validateBasePreimagesForRollback(inspected);
-          const recordedRollbackTemps = new Map();
-          const onRollbackTemp = (item, tempFileName) => {
-            if (!recordedRollbackTemps.has(item.diff.id)) {
-              recordedRollbackTemps.set(item.diff.id, []);
-            }
-            recordedRollbackTemps.get(item.diff.id).push(tempFileName);
-          };
           try {
-            rollbackRenamedDiskItems(inspected, fsOps, { onTempCreated: onRollbackTemp });
+            const reservedRollbackTemps = reserveRollbackTempNamesForItems(inspected);
+            await persistRollbackTempNamesToJournals(
+              queryFn,
+              taskId,
+              taskJournalRes.rows,
+              reservedRollbackTemps,
+              { throwOnError: true }
+            );
+            rollbackRenamedDiskItems(inspected, fsOps);
           } catch (ioErr) {
-            await persistRollbackTempNamesToJournals(queryFn, taskId, taskJournalRes.rows, recordedRollbackTemps);
+            if (ioErr?.code === 'JOURNAL_PATH_ESCAPE') {
+              throw ioErr;
+            }
             try {
               await queryFn(
                 `UPDATE krusch_apply_journal SET error_message = $1 WHERE task_id = $2 AND state = 'APPLYING'`,
@@ -1478,41 +1614,62 @@ export class KruschStateManager {
           let validationMismatch = null;
           await withTxFn(async (client) => {
             const ids = inspected.map(i => i.diff.id);
+            const inspectedIdSet = new Set(ids);
+            const requiredJournalIds = Array.from(journalDiffIds);
+            const lockIds = Array.from(new Set([...ids, ...requiredJournalIds])).sort((a, b) => a - b);
             const lockedRes = await client.query(
               `SELECT id, status, sha256_hash, original_sha256, staged_content, file_path
                FROM krusch_staged_diffs
                WHERE id = ANY($1::int[]) AND task_id = $2
                ORDER BY id ASC
                FOR UPDATE`,
-              [ids, taskId]
+              [lockIds, taskId]
             );
             const lockedById = new Map((lockedRes.rows || []).map(r => [r.id, r]));
 
-            for (const item of inspected) {
-              const locked = lockedById.get(item.diff.id);
+            for (const jDiffId of requiredJournalIds) {
+              const locked = lockedById.get(jDiffId);
               if (!locked) {
-                validationMismatch = `RECOVERY_ROW_MISSING: diff ${item.diff.id} ('${item.diff.file_path}') disappeared before APPLIED promotion.`;
+                validationMismatch = `RECOVERY_JOURNAL_MEMBER_MISSING: journal diff ${jDiffId} is missing from krusch_staged_diffs before APPLIED promotion.`;
                 break;
               }
-              const allowedStatuses = item.journalEntry
-                ? ['APPLYING', 'PENDING', 'APPLIED']
-                : ['APPLYING'];
-              if (!allowedStatuses.includes(locked.status)) {
-                validationMismatch = `RECOVERY_STATUS_MISMATCH: diff ${item.diff.id} ('${item.diff.file_path}') is '${locked.status}' (expected ${allowedStatuses.join(' or ')}).`;
+              if (!['APPLYING', 'PENDING', 'APPLIED'].includes(locked.status)) {
+                validationMismatch = `RECOVERY_JOURNAL_MEMBER_INELIGIBLE: journal diff ${jDiffId} ('${locked.file_path}') is '${locked.status}' (expected APPLYING, PENDING, or APPLIED).`;
                 break;
               }
-              const recomputedStagedHash = crypto.createHash('sha256').update(locked.staged_content ?? '').digest('hex');
-              if (recomputedStagedHash !== item.stagedHash) {
-                validationMismatch = `RECOVERY_HASH_MISMATCH: recomputed staged_content SHA-256 (${recomputedStagedHash}) does not match journal/expected stagedHash (${item.stagedHash}) for diff ${item.diff.id} ('${item.diff.file_path}').`;
+              if (!inspectedIdSet.has(jDiffId)) {
+                validationMismatch = `RECOVERY_JOURNAL_MEMBER_MISSING: journal diff ${jDiffId} ('${locked.file_path}') was not included in inspected recovery set.`;
                 break;
               }
-              if (locked.sha256_hash !== item.stagedHash) {
-                validationMismatch = `RECOVERY_HASH_MISMATCH: DB sha256_hash (${locked.sha256_hash}) does not match journal/expected stagedHash (${item.stagedHash}) for diff ${item.diff.id} ('${item.diff.file_path}').`;
-                break;
-              }
-              if ((locked.original_sha256 ?? null) !== (item.originalHash ?? null)) {
-                validationMismatch = `RECOVERY_BASE_HASH_MISMATCH: DB original_sha256 (${locked.original_sha256 ?? 'null'}) does not match journal/expected originalHash (${item.originalHash ?? 'null'}) for diff ${item.diff.id} ('${item.diff.file_path}').`;
-                break;
+            }
+
+            if (!validationMismatch) {
+              for (const item of inspected) {
+                const locked = lockedById.get(item.diff.id);
+                if (!locked) {
+                  validationMismatch = `RECOVERY_ROW_MISSING: diff ${item.diff.id} ('${item.diff.file_path}') disappeared before APPLIED promotion.`;
+                  break;
+                }
+                const allowedStatuses = item.journalEntry
+                  ? ['APPLYING', 'PENDING', 'APPLIED']
+                  : ['APPLYING'];
+                if (!allowedStatuses.includes(locked.status)) {
+                  validationMismatch = `RECOVERY_STATUS_MISMATCH: diff ${item.diff.id} ('${item.diff.file_path}') is '${locked.status}' (expected ${allowedStatuses.join(' or ')}).`;
+                  break;
+                }
+                const recomputedStagedHash = crypto.createHash('sha256').update(locked.staged_content ?? '').digest('hex');
+                if (recomputedStagedHash !== item.stagedHash) {
+                  validationMismatch = `RECOVERY_HASH_MISMATCH: recomputed staged_content SHA-256 (${recomputedStagedHash}) does not match journal/expected stagedHash (${item.stagedHash}) for diff ${item.diff.id} ('${item.diff.file_path}').`;
+                  break;
+                }
+                if (locked.sha256_hash !== item.stagedHash) {
+                  validationMismatch = `RECOVERY_HASH_MISMATCH: DB sha256_hash (${locked.sha256_hash}) does not match journal/expected stagedHash (${item.stagedHash}) for diff ${item.diff.id} ('${item.diff.file_path}').`;
+                  break;
+                }
+                if ((locked.original_sha256 ?? null) !== (item.originalHash ?? null)) {
+                  validationMismatch = `RECOVERY_BASE_HASH_MISMATCH: DB original_sha256 (${locked.original_sha256 ?? 'null'}) does not match journal/expected originalHash (${item.originalHash ?? 'null'}) for diff ${item.diff.id} ('${item.diff.file_path}').`;
+                  break;
+                }
               }
             }
 
@@ -1524,7 +1681,7 @@ export class KruschStateManager {
               await client.query(
                 `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
                  VALUES ($1, NULL, 'recovery_deferred_integrity_error', $2, NOW())`,
-                [taskId, sanitizePgJsonb({ error: validationMismatch, diffIds: ids })]
+                [taskId, sanitizePgJsonb({ error: validationMismatch, diffIds: lockIds })]
               );
               return;
             }
@@ -1597,18 +1754,21 @@ export class KruschStateManager {
           // 1. First validate ALL base preimage hashes BEFORE mutating disk.
           validateBasePreimagesForRollback(inspected);
 
-          // 2. Perform ALL physical disk rollbacks before touching DB status.
-          const recordedRollbackTemps = new Map();
-          const onRollbackTemp = (item, tempFileName) => {
-            if (!recordedRollbackTemps.has(item.diff.id)) {
-              recordedRollbackTemps.set(item.diff.id, []);
-            }
-            recordedRollbackTemps.get(item.diff.id).push(tempFileName);
-          };
+          // 2. Persist reserved rollback temp filenames BEFORE creating temp files, then perform disk rollbacks.
           try {
-            rollbackRenamedDiskItems(inspected, fsOps, { onTempCreated: onRollbackTemp });
+            const reservedRollbackTemps = reserveRollbackTempNamesForItems(inspected);
+            await persistRollbackTempNamesToJournals(
+              queryFn,
+              taskId,
+              taskJournalRes.rows,
+              reservedRollbackTemps,
+              { throwOnError: true }
+            );
+            rollbackRenamedDiskItems(inspected, fsOps);
           } catch (ioErr) {
-            await persistRollbackTempNamesToJournals(queryFn, taskId, taskJournalRes.rows, recordedRollbackTemps);
+            if (ioErr?.code === 'JOURNAL_PATH_ESCAPE') {
+              throw ioErr;
+            }
             // 3. Compound I/O fault during disk rollback: preserve APPLYING state so next recovery heals remaining files!
             try {
               await queryFn(
@@ -1893,6 +2053,8 @@ export class KruschStateManager {
 
         verifiedTargets.push({
           diff,
+          canonicalProjectPath: canonical.projectPath,
+          relativeFilePath: canonical.filePath,
           fullPath,
           targetDir,
           stagedHash: computedStagedHash,
@@ -1943,6 +2105,8 @@ export class KruschStateManager {
 
           preparedFiles.push({
             diff: item.diff,
+            canonicalProjectPath: item.canonicalProjectPath,
+            relativeFilePath: item.relativeFilePath,
             tempPath,
             tempFileName,
             fullPath: item.fullPath,
@@ -2119,58 +2283,96 @@ export class KruschStateManager {
         }
       } catch (renameErr) {
         const rollbackErrors = [];
-        const recordedRollbackTemps = new Map();
+        const reservedRollbackTemps = new Map();
+        const reservedByDiffId = new Map();
         for (const item of renamedSoFar) {
+          if (item.diskExisted) {
+            const rbTempFileName = allocateAtomicTempFileName(item.fullPath);
+            reservedByDiffId.set(item.diff.id, rbTempFileName);
+            if (!reservedRollbackTemps.has(item.diff.id)) {
+              reservedRollbackTemps.set(item.diff.id, []);
+            }
+            reservedRollbackTemps.get(item.diff.id).push(rbTempFileName);
+          }
+        }
+        let rollbackJournalPersistFailed = false;
+        if (journalId && reservedRollbackTemps.size > 0) {
           try {
-            assertNotUnexpectedSymlink(item.fullPath, fsOps, false);
-            // Verify current disk hash matches stagedHash before restoring preimage or unlinking
-            const { exists: curExists, content: curContent } = readTextIfExists(item.fullPath, fsOps);
-            const curHash = curExists
-              ? crypto.createHash('sha256').update(curContent).digest('hex')
-              : null;
-            if (curHash !== item.stagedHash) {
-              const alreadyOriginal = item.diskExisted
-                ? (curExists && curHash === (item.diff.original_sha256 || null))
-                : !curExists;
-              if (alreadyOriginal) {
+            await persistRollbackTempNamesToJournals(
+              queryFn,
+              taskId,
+              [{ id: journalId, files: journalPayload }],
+              reservedRollbackTemps,
+              { throwOnError: true }
+            );
+          } catch (persistErr) {
+            rollbackJournalPersistFailed = true;
+            rollbackErrors.push({
+              filePath: renamedSoFar.find(i => i.diskExisted)?.diff.file_path || 'journal',
+              error: `ROLLBACK_JOURNAL_PERSIST_FAILED: ${persistErr.message}`,
+              code: persistErr.code || 'ROLLBACK_JOURNAL_PERSIST_FAILED'
+            });
+          }
+        }
+
+        if (!rollbackJournalPersistFailed) {
+          for (const item of renamedSoFar) {
+            try {
+              const destGuard = {
+                canonicalBaseProject: item.canonicalProjectPath || canonicalBaseProject,
+                relPath: item.relativeFilePath || item.diff.file_path,
+                expectedFullPath: item.fullPath,
+                fsOps,
+                allowSymlink: false
+              };
+              assertRollbackDestinationSafe(destGuard);
+              // Verify current disk hash matches stagedHash before restoring preimage or unlinking
+              const { exists: curExists, content: curContent } = readTextIfExists(item.fullPath, fsOps);
+              const curHash = curExists
+                ? crypto.createHash('sha256').update(curContent).digest('hex')
+                : null;
+              if (curHash !== item.stagedHash) {
+                const alreadyOriginal = item.diskExisted
+                  ? (curExists && curHash === (item.diff.original_sha256 || null))
+                  : !curExists;
+                if (alreadyOriginal) {
+                  continue;
+                }
+                rollbackErrors.push({
+                  filePath: item.diff.file_path,
+                  error: `ROLLBACK_DRIFT_DETECTED: disk file changed externally during rollback (expected ${item.stagedHash}, found ${curHash || 'absent'})`,
+                  code: 'ROLLBACK_DRIFT_DETECTED'
+                });
                 continue;
               }
-              rollbackErrors.push({
-                filePath: item.diff.file_path,
-                error: `ROLLBACK_DRIFT_DETECTED: disk file changed externally during rollback (expected ${item.stagedHash}, found ${curHash || 'absent'})`,
-                code: 'ROLLBACK_DRIFT_DETECTED'
-              });
-              continue;
-            }
 
-            if (item.diskExisted) {
-              atomicWriteFile(
-                item.fullPath,
-                item.originalContent ?? '',
-                fsOps,
-                {
-                  ...(typeof item.originalMode === 'number' ? { mode: item.originalMode } : {}),
-                  onTempCreated: (tempFileName) => {
-                    if (!recordedRollbackTemps.has(item.diff.id)) {
-                      recordedRollbackTemps.set(item.diff.id, []);
-                    }
-                    recordedRollbackTemps.get(item.diff.id).push(tempFileName);
+              if (item.diskExisted) {
+                assertRollbackDestinationSafe(destGuard);
+                const rbTempFileName = reservedByDiffId.get(item.diff.id);
+                atomicWriteFile(
+                  item.fullPath,
+                  item.originalContent ?? '',
+                  fsOps,
+                  {
+                    ...(typeof item.originalMode === 'number' ? { mode: item.originalMode } : {}),
+                    ...(rbTempFileName ? { tempFileName: rbTempFileName } : {})
                   }
+                );
+              } else {
+                assertRollbackDestinationSafe(destGuard);
+                const unlinked = unlinkIfExists(item.fullPath, fsOps);
+                if (unlinked) {
+                  fsyncDirectory(path.dirname(item.fullPath), fsOps);
                 }
-              );
-            } else {
-              const unlinked = unlinkIfExists(item.fullPath, fsOps);
-              if (unlinked) {
-                fsyncDirectory(path.dirname(item.fullPath), fsOps);
               }
-            }
-          } catch (rbErr) {
-            if (rbErr?.code !== 'ENOENT') {
-              rollbackErrors.push({
-                filePath: item.diff.file_path,
-                error: rbErr.message,
-                code: rbErr.code || null
-              });
+            } catch (rbErr) {
+              if (rbErr?.code !== 'ENOENT') {
+                rollbackErrors.push({
+                  filePath: item.diff.file_path,
+                  error: rbErr.message,
+                  code: rbErr.code || null
+                });
+              }
             }
           }
         }
@@ -2192,14 +2394,6 @@ export class KruschStateManager {
         if (rollbackErrors.length > 0) {
           // Case 4B: Compound failure during rollback!
           // Preserve APPLYING status in both krusch_staged_diffs and krusch_apply_journal so recovery heals torn disk state.
-          if (journalId && recordedRollbackTemps.size > 0) {
-            await persistRollbackTempNamesToJournals(
-              queryFn,
-              taskId,
-              [{ id: journalId, files: journalPayload }],
-              recordedRollbackTemps
-            );
-          }
           const rollbackSummary = rollbackErrors.map(e => `${e.filePath}:${e.error}`).join(', ');
           const compoundMessage = `COMPOUND_ROLLBACK_FAILED: primary=${renameErr.message}; rollback=${rollbackSummary}`;
           if (journalId) {
