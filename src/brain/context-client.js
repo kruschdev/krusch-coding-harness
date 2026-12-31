@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { query } from './pool.js';
 import { KruschSymbolIndexer } from './indexer.js';
+import { canonicalizePaths } from './state-manager.js';
 
 const TRUTHY_DEBUG_VALUES = new Set(['1', 'true', 'yes', 'on', 'debug']);
 
@@ -11,14 +12,37 @@ export function isKruschDebugEnabled(env = process.env) {
   return TRUTHY_DEBUG_VALUES.has(raw.trim().toLowerCase());
 }
 
+function normalizeScopeOptions(optionsOrProject) {
+  if (typeof optionsOrProject === 'string') {
+    return { projectPath: optionsOrProject, global: false };
+  }
+  if (optionsOrProject && typeof optionsOrProject === 'object') {
+    return {
+      projectPath: optionsOrProject.projectPath || null,
+      global: Boolean(optionsOrProject.global),
+    };
+  }
+  return { projectPath: null, global: false };
+}
+
+function resolveCanonicalProjectRoot(projectPath) {
+  if (!projectPath) return null;
+  try {
+    return canonicalizePaths(projectPath, '.').projectPath;
+  } catch {
+    return path.resolve(projectPath).split(path.sep).join('/');
+  }
+}
+
 export class KruschContextClient {
   /**
    * Assemble grounded context for a prompt or file scope.
    */
   static async assembleContext(projectPath, queryText = '', options = {}) {
+    const canonicalRoot = resolveCanonicalProjectRoot(projectPath);
     if (options.indexSymbols !== false) {
       try {
-        await KruschSymbolIndexer.indexProject(projectPath, { maxFiles: 30 });
+        await KruschSymbolIndexer.indexProject(canonicalRoot || projectPath, { maxFiles: 30 });
       } catch (err) {
         if (isKruschDebugEnabled()) {
           console.warn('[KruschContextClient] Optional symbol indexing skipped:', err.message);
@@ -26,9 +50,10 @@ export class KruschContextClient {
       }
     }
 
-    const symbolMatches = await this.searchCodeSymbols(queryText, options.limit || 10);
-    const recentMemories = await this.getRecentMemories(5);
-    const repoFiles = await this.getProjectFiles(projectPath, options.maxFiles || 50);
+    const scopeOpts = { projectPath: canonicalRoot, global: Boolean(options.global) };
+    const symbolMatches = await this.searchCodeSymbols(queryText, options.limit || 10, scopeOpts);
+    const recentMemories = await this.getRecentMemories(5, scopeOpts);
+    const repoFiles = await this.getProjectFiles(canonicalRoot || projectPath, options.maxFiles || 50);
 
     const formattedTree = this.formatRepoTree(repoFiles, 30);
     const formattedSymbols = this.formatSymbols(symbolMatches);
@@ -50,6 +75,23 @@ export class KruschContextClient {
    * 3. Task symbols snapshotted in krusch_task_symbols.
    */
   static async assembleTaskContext(taskId, projectPath, options = {}) {
+    let authoritativeProjectPath = projectPath;
+    try {
+      const taskRes = await query(
+        'SELECT project_path FROM krusch_tasks WHERE id = $1',
+        [taskId],
+        { silent: true }
+      );
+      if (taskRes.rows?.[0]?.project_path) {
+        authoritativeProjectPath = taskRes.rows[0].project_path;
+      }
+    } catch (err) {
+      if (isKruschDebugEnabled()) {
+        console.warn('[KruschContextClient] Task project_path lookup failed:', err.message);
+      }
+    }
+    const canonicalRoot = resolveCanonicalProjectRoot(authoritativeProjectPath);
+
     let stagedFiles = [];
     try {
       const stagedRows = await query(
@@ -88,12 +130,27 @@ export class KruschContextClient {
       }
     }
 
-    const scopedFiles = Array.from(new Set([...stagedFiles, ...errorFiles]));
+    const rawScopedFiles = Array.from(new Set([...stagedFiles, ...errorFiles]));
+    const scopedFiles = [];
+    if (canonicalRoot) {
+      for (const candidate of rawScopedFiles) {
+        try {
+          const canonical = canonicalizePaths(canonicalRoot, candidate);
+          if (!scopedFiles.includes(canonical.filePath)) {
+            scopedFiles.push(canonical.filePath);
+          }
+        } catch (err) {
+          if (isKruschDebugEnabled()) {
+            console.warn(`[KruschContextClient] Skipping out-of-root file '${candidate}':`, err.message);
+          }
+        }
+      }
+    }
 
     // Snapshot symbols for scoped files into krusch_task_symbols
-    if (scopedFiles.length > 0) {
+    if (scopedFiles.length > 0 && canonicalRoot) {
       try {
-        await KruschSymbolIndexer.snapshotTaskSymbols(taskId, projectPath, scopedFiles);
+        await KruschSymbolIndexer.snapshotTaskSymbols(taskId, canonicalRoot, scopedFiles);
       } catch (err) {
         if (isKruschDebugEnabled()) {
           console.warn('[KruschContextClient] Task symbol snapshot failed:', err.message);
@@ -118,12 +175,14 @@ export class KruschContextClient {
       }
     }
 
+    const scopeOpts = { projectPath: canonicalRoot, global: Boolean(options.global) };
+
     // Fallback if no task symbols yet
     if (symbols.length === 0 && options.queryText) {
-      symbols = await KruschContextClient.searchCodeSymbols(options.queryText, 10);
+      symbols = await KruschContextClient.searchCodeSymbols(options.queryText, 10, scopeOpts);
     }
 
-    const recentMemories = await KruschContextClient.getRecentMemories(5);
+    const recentMemories = await KruschContextClient.getRecentMemories(5, scopeOpts);
     const formattedSymbols = KruschContextClient.formatSymbols(symbols);
 
     return {
@@ -189,17 +248,23 @@ ${memoryLines}`;
    * Search code symbols in PostgreSQL via exact match, trigram, or tsvector.
    * Checks native krusch_code_symbols table first, falling back to legacy code_symbols if present.
    */
-  static async searchCodeSymbols(queryTerm, limit = 10) {
+  static async searchCodeSymbols(queryTerm, limit = 10, options = {}) {
     if (!queryTerm || queryTerm.trim() === '') return [];
+    const scope = normalizeScopeOptions(options);
+    const canonicalProject = scope.global ? null : resolveCanonicalProjectRoot(scope.projectPath);
+    const pattern = `%${queryTerm.trim()}%`;
+
     try {
+      const params = canonicalProject ? [pattern, limit, canonicalProject] : [pattern, limit];
+      const projectFilter = canonicalProject ? ' AND project_path = $3' : '';
       const sql = `
         SELECT file_path, symbol_name, symbol_type, start_line, end_line, signature
         FROM krusch_code_symbols
-        WHERE symbol_name ILIKE $1 OR signature ILIKE $1
+        WHERE (symbol_name ILIKE $1 OR signature ILIKE $1)${projectFilter}
         ORDER BY LENGTH(symbol_name) ASC
         LIMIT $2;
       `;
-      const res = await query(sql, [`%${queryTerm.trim()}%`, limit]);
+      const res = await query(sql, params);
       if (res && res.rows && res.rows.length > 0) {
         return res.rows;
       }
@@ -210,14 +275,16 @@ ${memoryLines}`;
     }
 
     try {
+      const legacyParams = canonicalProject ? [pattern, limit, canonicalProject] : [pattern, limit];
+      const legacyFilter = canonicalProject ? ' AND project_path = $3' : '';
       const legacySql = `
         SELECT file_path, symbol_name, symbol_type, start_line, end_line, signature
         FROM code_symbols
-        WHERE symbol_name ILIKE $1 OR signature ILIKE $1
+        WHERE (symbol_name ILIKE $1 OR signature ILIKE $1)${legacyFilter}
         ORDER BY LENGTH(symbol_name) ASC
         LIMIT $2;
       `;
-      const res = await query(legacySql, [`%${queryTerm.trim()}%`, limit], { silent: true });
+      const res = await query(legacySql, legacyParams, { silent: true });
       return res.rows;
     } catch (err) {
       if (isKruschDebugEnabled()) {
@@ -231,15 +298,21 @@ ${memoryLines}`;
    * Retrieve recent episodic memories from PostgreSQL.
    * Checks native krusch_memories table first, falling back to legacy ide_agent_memory if present.
    */
-  static async getRecentMemories(limit = 5) {
+  static async getRecentMemories(limit = 5, options = {}) {
+    const scope = normalizeScopeOptions(options);
+    const canonicalProject = scope.global ? null : resolveCanonicalProjectRoot(scope.projectPath);
+
     try {
+      const params = canonicalProject ? [limit, canonicalProject] : [limit];
+      const whereClause = canonicalProject ? 'WHERE project_path = $2' : '';
       const sql = `
         SELECT id, content, category, tags, project_path, created_at
         FROM krusch_memories
+        ${whereClause}
         ORDER BY created_at DESC
         LIMIT $1;
       `;
-      const res = await query(sql, [limit]);
+      const res = await query(sql, params);
       if (res && res.rows && res.rows.length > 0) {
         return res.rows;
       }
@@ -250,13 +323,16 @@ ${memoryLines}`;
     }
 
     try {
+      const legacyParams = canonicalProject ? [limit, canonicalProject] : [limit];
+      const legacyWhere = canonicalProject ? 'WHERE project = $2' : '';
       const legacySql = `
         SELECT id, content, category, tags, project, created_at
         FROM ide_agent_memory
+        ${legacyWhere}
         ORDER BY created_at DESC
         LIMIT $1;
       `;
-      const res = await query(legacySql, [limit], { silent: true });
+      const res = await query(legacySql, legacyParams, { silent: true });
       return res.rows;
     } catch (err) {
       if (isKruschDebugEnabled()) {

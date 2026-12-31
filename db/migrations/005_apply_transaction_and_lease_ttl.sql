@@ -12,15 +12,7 @@ ALTER TABLE krusch_staged_diffs ADD CONSTRAINT chk_krusch_staged_diffs_status
     CHECK (status IN ('PENDING', 'APPLYING', 'APPLIED', 'COMMITTED', 'REJECTED'));
 
 -- 2. Add lease_expires_at column
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM information_schema.columns
-        WHERE table_name = 'krusch_staged_diffs' AND column_name = 'lease_expires_at'
-    ) THEN
-        ALTER TABLE krusch_staged_diffs ADD COLUMN lease_expires_at TIMESTAMP WITH TIME ZONE;
-    END IF;
-END $$;
+ALTER TABLE krusch_staged_diffs ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMP WITH TIME ZONE;
 
 -- Backfill lease_expires_at for existing active diffs (15 minute default window from creation)
 UPDATE krusch_staged_diffs

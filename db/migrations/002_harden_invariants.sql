@@ -7,15 +7,7 @@
 ALTER TABLE krusch_tasks ALTER COLUMN phase SET DEFAULT 'INIT';
 
 -- 2. Add project_path column to krusch_staged_diffs if not present
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM information_schema.columns
-        WHERE table_name = 'krusch_staged_diffs' AND column_name = 'project_path'
-    ) THEN
-        ALTER TABLE krusch_staged_diffs ADD COLUMN project_path TEXT;
-    END IF;
-END $$;
+ALTER TABLE krusch_staged_diffs ADD COLUMN IF NOT EXISTS project_path TEXT;
 
 -- Backfill project_path from parent task
 UPDATE krusch_staged_diffs d

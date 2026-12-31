@@ -1,10 +1,101 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { query, withTransaction } from './pool.js';
+import { query, withTransaction, pool, isEphemeralMode } from './pool.js';
 import { KruschTestRunner } from '../verify/test-runner.js';
 
 const BENIGN_DIR_FSYNC_CODES = new Set(['EINVAL', 'EBADF', 'EISDIR', 'ENOTSUP', 'EPERM']);
+const inProcessTaskLocks = new Map();
+
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function readFileModeIfExists(filePath, fsOps = fs) {
+  try {
+    if (typeof fsOps.statSync === 'function') {
+      return fsOps.statSync(filePath).mode & 0o7777;
+    }
+  } catch (err) {
+    if (err && err.code !== 'ENOENT') {
+      throw err;
+    }
+  }
+  return null;
+}
+
+function applyFileMode(fd, tempPath, mode, fsOps = fs) {
+  if (typeof mode !== 'number' || !Number.isFinite(mode)) return;
+  const masked = mode & 0o7777;
+  if (fd !== null && fd !== undefined && typeof fsOps.fchmodSync === 'function') {
+    fsOps.fchmodSync(fd, masked);
+  } else if (typeof fsOps.chmodSync === 'function') {
+    fsOps.chmodSync(tempPath, masked);
+  }
+}
+
+function deriveTaskAdvisoryLockKeys(taskId) {
+  const digest = crypto.createHash('sha256').update(`krusch:apply:${String(taskId)}`).digest();
+  return [digest.readInt32BE(0), digest.readInt32BE(4)];
+}
+
+async function withTaskApplyLock(taskId, fn, options = {}) {
+  if (!taskId || options?._heldTaskLockId === taskId) {
+    return await fn();
+  }
+
+  const prev = inProcessTaskLocks.get(taskId) || Promise.resolve();
+  let releaseInProcess;
+  const current = new Promise((resolve) => {
+    releaseInProcess = resolve;
+  });
+  const tail = prev.then(() => current, () => current);
+  inProcessTaskLocks.set(taskId, tail);
+
+  await prev.catch(() => {});
+
+  let lockClient = null;
+  let pgLockHeld = false;
+  const shouldUsePgLock =
+    !isEphemeralMode() &&
+    !options?.queryFn &&
+    !options?.withTransactionFn;
+  const [lockKey1, lockKey2] = deriveTaskAdvisoryLockKeys(taskId);
+
+  try {
+    if (shouldUsePgLock) {
+      try {
+        lockClient = await pool.connect();
+        await lockClient.query('SELECT pg_advisory_lock($1, $2)', [lockKey1, lockKey2]);
+        pgLockHeld = true;
+      } catch (lockErr) {
+        if (lockClient) {
+          try { lockClient.release(); } catch (_) {}
+          lockClient = null;
+        }
+        if (lockErr?.code !== '42883') {
+          throw lockErr;
+        }
+      }
+    }
+    return await fn();
+  } finally {
+    if (pgLockHeld && lockClient) {
+      try {
+        await lockClient.query('SELECT pg_advisory_unlock($1, $2)', [lockKey1, lockKey2]);
+      } catch (unlockErr) {
+        console.warn(`[KruschStateManager] Failed releasing advisory lock for task ${taskId}: ${unlockErr.message}`);
+      }
+    }
+    if (lockClient) {
+      try { lockClient.release(); } catch (_) {}
+    }
+    releaseInProcess();
+    if (inProcessTaskLocks.get(taskId) === tail) {
+      inProcessTaskLocks.delete(taskId);
+    }
+  }
+}
 
 /**
  * Flush parent directory metadata after atomic rename or unlink so directory entries
@@ -103,18 +194,37 @@ function writeAllSync(fd, content, tempPath, fsOps = fs) {
 }
 
 /**
- * Clean up orphaned temporary files matching .${basename}.krusch-*-tmp-*
- * Propagates directory I/O errors (EIO, EACCES) when throwOnIoError is true.
+ * Clean up orphaned temporary files owned by the harness for `fullPath`.
+ * When `ownedTempNames` is provided (from durable journal entries), restricts cleanup strictly
+ * to those exact recorded filenames (plus exact atomic rollback temp siblings).
+ * Otherwise matches strictly the harness's timestamp+suffix temp grammar so unrelated files
+ * like `.a.krusch-notes-tmp-backup` are never unlinked.
  */
-export function cleanOrphanedTempFiles(fullPath, fsOps = fs, { throwOnIoError = false } = {}) {
+export function cleanOrphanedTempFiles(fullPath, fsOps = fs, { throwOnIoError = false, ownedTempNames = null } = {}) {
   const targetDir = path.dirname(fullPath);
   const baseName = path.basename(fullPath);
+  const escapedBase = escapeRegExp(baseName);
+  const atomicRollbackPattern = new RegExp(`^\\.${escapedBase}\\.krusch-atomic-tmp-\\d+-[0-9a-f]{8}$`);
+  const legacyOwnedPattern = new RegExp(`^\\.${escapedBase}\\.krusch-(?:tmp|atomic-tmp)-[A-Za-z0-9]+-[A-Za-z0-9]+$`);
+
+  const ownedSet = new Set();
+  if (ownedTempNames) {
+    for (const rawName of ownedTempNames) {
+      if (typeof rawName === 'string' && rawName.length > 0 && path.basename(rawName) === rawName && !rawName.includes('/') && !rawName.includes('\\')) {
+        ownedSet.add(rawName);
+      }
+    }
+  }
+
   try {
     const entries = fsOps.readdirSync(targetDir);
-    const prefix = `.${baseName}.krusch-`;
     for (const entry of entries) {
       const file = typeof entry === 'string' ? entry : entry?.name;
-      if (file && file.startsWith(prefix) && file.includes('-tmp-')) {
+      if (!file) continue;
+      const shouldDelete = ownedSet.size > 0
+        ? (ownedSet.has(file) || atomicRollbackPattern.test(file))
+        : legacyOwnedPattern.test(file);
+      if (shouldDelete) {
         try {
           fsOps.unlinkSync(path.join(targetDir, file));
         } catch (err) {
@@ -135,11 +245,15 @@ export function cleanOrphanedTempFiles(fullPath, fsOps = fs, { throwOnIoError = 
 
 /**
  * Write a file atomically using a temporary sibling file, full-buffer write loop, fsync,
- * atomic POSIX rename, and parent directory fsync. Never leaks file descriptors or partial temp files.
+ * permission preservation, atomic POSIX rename, and parent directory fsync.
+ * Never leaks file descriptors or partial temp files.
  */
-export function atomicWriteFile(targetPath, content, fsOps = fs) {
+export function atomicWriteFile(targetPath, content, fsOps = fs, options = {}) {
   const targetDir = path.dirname(targetPath);
   fsOps.mkdirSync(targetDir, { recursive: true });
+  const targetMode = (options && typeof options.mode === 'number')
+    ? (options.mode & 0o7777)
+    : readFileModeIfExists(targetPath, fsOps);
   const randSuffix = crypto.randomBytes(4).toString('hex');
   const tempPath = path.resolve(targetDir, `.${path.basename(targetPath)}.krusch-atomic-tmp-${Date.now()}-${randSuffix}`);
   const fd = fsOps.openSync(tempPath, 'w');
@@ -147,6 +261,7 @@ export function atomicWriteFile(targetPath, content, fsOps = fs) {
     let writeErr = null;
     try {
       writeAllSync(fd, content, tempPath, fsOps);
+      applyFileMode(fd, tempPath, targetMode, fsOps);
       fsOps.fsyncSync(fd);
     } catch (err) {
       writeErr = err;
@@ -282,10 +397,9 @@ function sanitizePgValue(val) {
   }
   if (Array.isArray(val)) return val.map(sanitizePgValue);
   if (val && typeof val === 'object') {
-    const out = {};
+    const out = Object.create(null);
     for (const [k, v] of Object.entries(val)) {
       const safeKey = k.toWellFormed().replace(/\0/g, '');
-      if (safeKey === '__proto__' || safeKey === 'constructor' || safeKey === 'prototype') continue;
       if (Object.hasOwn(out, safeKey)) {
         throw new Error(`JSONB_KEY_COLLISION: Normalized key '${safeKey}' collides with an existing property.`);
       }
@@ -299,6 +413,98 @@ function sanitizePgValue(val) {
 function sanitizePgJsonb(val) {
   const serialized = JSON.stringify(sanitizePgValue(val ?? null));
   return serialized === undefined ? 'null' : serialized;
+}
+
+async function storeStagedBlobs(runQuery, { stagedContent, hash, originalContent, originalHash, hasClient }) {
+  let savepointActive = false;
+  try {
+    if (hasClient) {
+      await runQuery('SAVEPOINT krusch_blobs_sp');
+      savepointActive = true;
+    }
+    await runQuery(
+      `INSERT INTO krusch_blobs (sha256, content, byte_size, created_at)
+       VALUES ($1, $2, $3, NOW())
+       ON CONFLICT (sha256) DO NOTHING`,
+      [hash, stagedContent, Buffer.byteLength(stagedContent, 'utf-8')]
+    );
+    if (originalHash && originalContent !== null && originalContent !== undefined) {
+      await runQuery(
+        `INSERT INTO krusch_blobs (sha256, content, byte_size, created_at)
+         VALUES ($1, $2, $3, NOW())
+         ON CONFLICT (sha256) DO NOTHING`,
+        [originalHash, originalContent, Buffer.byteLength(originalContent, 'utf-8')]
+      );
+    }
+    if (savepointActive) {
+      await runQuery('RELEASE SAVEPOINT krusch_blobs_sp');
+      savepointActive = false;
+    }
+  } catch (blobErr) {
+    if (savepointActive) {
+      try {
+        await runQuery('ROLLBACK TO SAVEPOINT krusch_blobs_sp');
+        await runQuery('RELEASE SAVEPOINT krusch_blobs_sp');
+      } catch (_spErr) {
+        // Ignore savepoint rollback failure if transaction is already aborted
+      }
+    }
+    console.warn(`[KruschStateManager] Non-fatal blob deduplication store warning: ${blobErr.message}`);
+  }
+}
+
+function validateBasePreimagesForRollback(items) {
+  for (const item of items) {
+    if (item.isRenamed && item.originalHash) {
+      if (item.originalContent === null || item.originalContent === undefined) {
+        throw new Error(
+          `CORRUPT_BASE_PREIMAGE: missing original_content for recorded base SHA-256 (${item.originalHash}) on file '${item.diff.file_path}'`
+        );
+      }
+      const preimageHash = crypto.createHash('sha256').update(item.originalContent).digest('hex');
+      if (preimageHash !== item.originalHash) {
+        throw new Error(
+          `CORRUPT_BASE_PREIMAGE: stored original_content SHA-256 (${preimageHash}) does not match recorded base SHA-256 (${item.originalHash}) for file '${item.diff.file_path}'`
+        );
+      }
+    }
+  }
+}
+
+function rollbackRenamedDiskItems(items, fsOps) {
+  for (const item of items) {
+    if (!item.isRenamed) continue;
+    const { exists: curExists, content: curContent } = readTextIfExists(item.fullPath, fsOps);
+    const curHash = curExists
+      ? crypto.createHash('sha256').update(curContent).digest('hex')
+      : null;
+
+    if (curHash !== item.stagedHash) {
+      const alreadyOriginal = item.originalHash
+        ? (curExists && curHash === item.originalHash)
+        : (item.existedAtStage ? (curExists && curContent === '') : !curExists);
+      if (alreadyOriginal) {
+        continue;
+      }
+      const driftErr = new Error(
+        `ROLLBACK_DRIFT_DETECTED: file '${item.diff.file_path}' changed externally during recovery rollback (expected ${item.stagedHash}, found ${curHash || 'absent'})`
+      );
+      driftErr.code = 'ROLLBACK_DRIFT_DETECTED';
+      throw driftErr;
+    }
+
+    if (item.originalHash || item.existedAtStage) {
+      const mode = typeof item.originalMode === 'number'
+        ? item.originalMode
+        : (typeof item.journalEntry?.originalMode === 'number' ? item.journalEntry.originalMode : undefined);
+      atomicWriteFile(item.fullPath, item.originalContent ?? '', fsOps, mode !== undefined ? { mode } : undefined);
+    } else {
+      const unlinked = unlinkIfExists(item.fullPath, fsOps);
+      if (unlinked) {
+        fsyncDirectory(path.dirname(item.fullPath), fsOps);
+      }
+    }
+  }
 }
 
 export class KruschStateManager {
@@ -465,10 +671,31 @@ export class KruschStateManager {
       ? crypto.createHash('sha256').update(originalContent).digest('hex')
       : null;
 
-    let targetProjectPath = projectPath;
-    if (!targetProjectPath) {
-      const taskRes = await runQuery('SELECT project_path FROM krusch_tasks WHERE id = $1', [taskId]);
-      targetProjectPath = taskRes.rows[0]?.project_path || process.cwd();
+    const externalClient = Boolean(client);
+    const hasClient = true;
+    const taskRes = await runQuery('SELECT project_path, phase FROM krusch_tasks WHERE id = $1 FOR UPDATE', [taskId]);
+    const taskRow = taskRes.rows[0] || null;
+    if (!taskRow && !externalClient) {
+      throw new Error(`Task '${taskId}' not found.`);
+    }
+    if (taskRow && (taskRow.phase === 'COMMITTED' || taskRow.phase === 'ABORTED')) {
+      throw new Error(
+        `Cannot stage diff for task '${taskId}': task is in terminal phase '${taskRow.phase}'.`
+      );
+    }
+
+    let targetProjectPath = taskRow?.project_path || projectPath || process.cwd();
+    if (taskRow?.project_path && projectPath) {
+      const canonicalTaskProject = canonicalizePaths(taskRow.project_path, '.').projectPath;
+      const canonicalRequestedProject = canonicalizePaths(projectPath, '.').projectPath;
+      if (canonicalTaskProject !== canonicalRequestedProject) {
+        const mismatchErr = new Error(
+          `PROJECT_PATH_MISMATCH: requested projectPath '${canonicalRequestedProject}' does not match task '${taskId}' project_path '${canonicalTaskProject}'.`
+        );
+        mismatchErr.code = 'PROJECT_PATH_MISMATCH';
+        throw mismatchErr;
+      }
+      targetProjectPath = canonicalTaskProject;
     }
 
     // Canonicalize paths to ensure single-writer lease consistency
@@ -481,13 +708,18 @@ export class KruschStateManager {
 
     // Check for existing active diff lease on this file in this project (PENDING, APPLYING, or APPLIED)
     const existingRes = await runQuery(
-      `SELECT id, task_id, status, lease_expires_at FROM krusch_staged_diffs WHERE project_path = $1 AND file_path = $2 AND status IN ('PENDING', 'APPLYING', 'APPLIED') FOR UPDATE`,
+      `SELECT id, task_id, status, lease_expires_at, sha256_hash, original_sha256, (lease_expires_at < NOW()) AS is_expired
+       FROM krusch_staged_diffs
+       WHERE project_path = $1 AND file_path = $2 AND status IN ('PENDING', 'APPLYING', 'APPLIED')
+       FOR UPDATE`,
       [targetProjectPath, canonicalFilePath]
     );
 
     if (existingRes.rows.length > 0) {
       const existing = existingRes.rows[0];
-      const isExpired = existing.lease_expires_at && new Date(existing.lease_expires_at) < new Date();
+      const isExpired = typeof existing.is_expired === 'boolean'
+        ? existing.is_expired
+        : Boolean(existing.lease_expires_at && new Date(existing.lease_expires_at) < new Date());
 
       if (existing.task_id === taskId) {
         if (existing.status !== 'PENDING') {
@@ -507,8 +739,67 @@ export class KruschStateManager {
           RETURNING *;
         `;
         const res = await runQuery(updateSql, [originalContent, stagedContent, diffPatch, hash, originalHash, ttlIntervalSql, existing.id]);
+        await storeStagedBlobs(runQuery, { stagedContent, hash, originalContent, originalHash, hasClient });
+
+        const contentChanged =
+          (existing.sha256_hash !== undefined && existing.sha256_hash !== hash) ||
+          (existing.original_sha256 !== undefined && (existing.original_sha256 ?? null) !== (originalHash ?? null));
+        if (contentChanged) {
+          let latestVerifId = null;
+          let spActive = false;
+          try {
+            await runQuery('SAVEPOINT krusch_diff_restaged_sp');
+            spActive = true;
+            const verifRes = await runQuery(
+              `SELECT id FROM krusch_verification_runs WHERE task_id = $1 ORDER BY id DESC, created_at DESC LIMIT 1`,
+              [taskId]
+            );
+            latestVerifId = verifRes.rows?.[0]?.id ?? null;
+            await runQuery(
+              `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
+               VALUES ($1, NULL, 'diff_restaged', $2, NOW())`,
+              [
+                taskId,
+                sanitizePgJsonb({
+                  diffId: existing.id,
+                  filePath: canonicalFilePath,
+                  previousSha256: existing.sha256_hash || null,
+                  newSha256: hash,
+                  previousOriginalSha256: existing.original_sha256 ?? null,
+                  newOriginalSha256: originalHash ?? null,
+                  latestVerificationRunId: latestVerifId
+                })
+              ]
+            );
+            await runQuery('RELEASE SAVEPOINT krusch_diff_restaged_sp');
+            spActive = false;
+          } catch (_restageErr) {
+            if (spActive) {
+              try {
+                await runQuery('ROLLBACK TO SAVEPOINT krusch_diff_restaged_sp');
+                await runQuery('RELEASE SAVEPOINT krusch_diff_restaged_sp');
+              } catch (_spErr) {}
+            }
+          }
+        }
         return res.rows[0];
       } else if (isExpired) {
+        if (existing.status === 'APPLYING') {
+          const conflictErr = new Error(
+            `CONCURRENCY_LEASE_CONFLICT: File '${canonicalFilePath}' has an expired APPLYING lease held by task '${existing.task_id}'. Run recoverInFlightApplies() before staging concurrent modifications.`
+          );
+          conflictErr.leaseConflictEvent = {
+            taskId,
+            payload: {
+              filePath: canonicalFilePath,
+              conflictTaskId: existing.task_id,
+              status: existing.status,
+              expiresAt: existing.lease_expires_at,
+              requiresRecovery: true
+            }
+          };
+          throw conflictErr;
+        }
         // Lease has expired; break/prune the stale lease and claim for new task
         await runQuery(`UPDATE krusch_staged_diffs SET status = 'REJECTED' WHERE id = $1`, [existing.id]);
         await runQuery(
@@ -609,41 +900,7 @@ export class KruschStateManager {
     }
 
     // Store blobs into krusch_blobs for content-addressing & deduplication
-    let savepointActive = false;
-    try {
-      if (client) {
-        await runQuery('SAVEPOINT krusch_blobs_sp');
-        savepointActive = true;
-      }
-      await runQuery(
-        `INSERT INTO krusch_blobs (sha256, content, byte_size, created_at)
-         VALUES ($1, $2, $3, NOW())
-         ON CONFLICT (sha256) DO NOTHING`,
-        [hash, stagedContent, Buffer.byteLength(stagedContent, 'utf-8')]
-      );
-      if (originalHash && originalContent !== null && originalContent !== undefined) {
-        await runQuery(
-          `INSERT INTO krusch_blobs (sha256, content, byte_size, created_at)
-           VALUES ($1, $2, $3, NOW())
-           ON CONFLICT (sha256) DO NOTHING`,
-          [originalHash, originalContent, Buffer.byteLength(originalContent, 'utf-8')]
-        );
-      }
-      if (savepointActive) {
-        await runQuery('RELEASE SAVEPOINT krusch_blobs_sp');
-        savepointActive = false;
-      }
-    } catch (blobErr) {
-      if (savepointActive) {
-        try {
-          await runQuery('ROLLBACK TO SAVEPOINT krusch_blobs_sp');
-          await runQuery('RELEASE SAVEPOINT krusch_blobs_sp');
-        } catch (_spErr) {
-          // Ignore savepoint rollback failure if transaction is already aborted
-        }
-      }
-      console.warn(`[KruschStateManager] Non-fatal blob deduplication store warning: ${blobErr.message}`);
-    }
+    await storeStagedBlobs(runQuery, { stagedContent, hash, originalContent, originalHash, hasClient });
 
     return res.rows[0];
   }
@@ -735,352 +992,427 @@ export class KruschStateManager {
     const fsOps = options?.fsOps || fs;
     const queryFn = options?.queryFn || query;
     const withTxFn = options?.withTransactionFn || withTransaction;
+    const taskFilter = options?.taskId || null;
 
     const canonicalFilter = projectPath ? canonicalizePaths(projectPath, '.').projectPath : null;
     const rawResolved = projectPath ? path.resolve(projectPath).split(path.sep).join('/') : null;
 
-    let journalSql = `SELECT * FROM krusch_apply_journal WHERE state = 'APPLYING' ORDER BY id ASC`;
+    let journalSql = `SELECT * FROM krusch_apply_journal WHERE state = 'APPLYING'`;
     const journalParams = [];
     if (canonicalFilter) {
       if (rawResolved && rawResolved !== canonicalFilter) {
-        journalSql = `SELECT * FROM krusch_apply_journal WHERE state = 'APPLYING' AND project_path IN ($1, $2) ORDER BY id ASC`;
         journalParams.push(canonicalFilter, rawResolved);
+        journalSql += ` AND project_path IN ($1, $2)`;
       } else {
-        journalSql = `SELECT * FROM krusch_apply_journal WHERE state = 'APPLYING' AND project_path = $1 ORDER BY id ASC`;
         journalParams.push(canonicalFilter);
+        journalSql += ` AND project_path = $1`;
       }
     }
+    if (taskFilter) {
+      journalParams.push(taskFilter);
+      journalSql += ` AND task_id = $${journalParams.length}`;
+    }
+    journalSql += ' ORDER BY id ASC';
     const journalRes = await queryFn(journalSql, journalParams);
 
-    let diffSql = `SELECT * FROM krusch_staged_diffs WHERE status = 'APPLYING' ORDER BY id ASC`;
+    let diffSql = `SELECT * FROM krusch_staged_diffs WHERE status = 'APPLYING'`;
     const diffParams = [];
     if (canonicalFilter) {
-      diffSql = `SELECT * FROM krusch_staged_diffs WHERE status = 'APPLYING' AND project_path = $1 ORDER BY id ASC`;
       diffParams.push(canonicalFilter);
+      diffSql += ` AND project_path = $1`;
     }
+    if (taskFilter) {
+      diffParams.push(taskFilter);
+      diffSql += ` AND task_id = $${diffParams.length}`;
+    }
+    diffSql += ' ORDER BY id ASC';
     const diffRes = await queryFn(diffSql, diffParams);
 
-    const allDiffs = [...diffRes.rows];
-    const seenDiffIds = new Set(allDiffs.map(d => d.id));
-    const journalEntryByDiffId = new Map();
-    const missingDiffIds = new Set();
-    const journalDiffIdsByRowId = new Map();
+    const candidateTaskIds = new Set();
+    for (const row of diffRes.rows) candidateTaskIds.add(row.task_id);
+    for (const jRow of journalRes.rows) candidateTaskIds.add(jRow.task_id);
 
-    for (const journalRow of journalRes.rows) {
-      const entries = parseJournalFiles(journalRow.files);
-      const rowDiffIds = [];
-      for (const entry of entries) {
-        if (entry && entry.diffId !== undefined && entry.diffId !== null) {
-          const idNum = Number(entry.diffId);
-          if (Number.isInteger(idNum)) {
-            rowDiffIds.push(idNum);
-            journalEntryByDiffId.set(idNum, entry);
-            if (!seenDiffIds.has(idNum)) {
-              missingDiffIds.add(idNum);
-            }
-          }
-        }
-      }
-      journalDiffIdsByRowId.set(journalRow.id, rowDiffIds);
-    }
-
-    if (missingDiffIds.size > 0) {
-      const extraRes = await queryFn(
-        `SELECT * FROM krusch_staged_diffs WHERE id = ANY($1::int[]) ORDER BY id ASC`,
-        [Array.from(missingDiffIds)]
-      );
-      for (const row of extraRes.rows) {
-        if (!seenDiffIds.has(row.id) && ['PENDING', 'APPLYING', 'APPLIED'].includes(row.status)) {
-          seenDiffIds.add(row.id);
-          allDiffs.push(row);
-        }
-      }
-      allDiffs.sort((a, b) => a.id - b.id);
-    }
-
-    // Group diffs by task_id to evaluate multi-file batch atomicity
-    const taskGroups = new Map();
-    for (const diff of allDiffs) {
-      if (!taskGroups.has(diff.task_id)) {
-        taskGroups.set(diff.task_id, []);
-      }
-      taskGroups.get(diff.task_id).push(diff);
-    }
-
-    // Close any orphaned active journal row that has zero matching active staged diffs
-    for (const journalRow of journalRes.rows) {
-      const rowDiffIds = journalDiffIdsByRowId.get(journalRow.id) || [];
-      const hasActiveDiffs = rowDiffIds.some(id => seenDiffIds.has(id)) || taskGroups.has(journalRow.task_id);
-      if (!hasActiveDiffs) {
-        await queryFn(
-          `UPDATE krusch_apply_journal
-           SET state = 'ROLLED_BACK', completed_at = NOW(), error_message = COALESCE(error_message, 'Orphaned apply journal with no matching staged diffs')
-           WHERE id = $1 AND state = 'APPLYING'`,
-          [journalRow.id]
-        );
-      }
-    }
-
-    if (taskGroups.size === 0) return [];
+    if (candidateTaskIds.size === 0) return [];
 
     const recovered = [];
 
-    for (const [taskId, batchDiffs] of taskGroups.entries()) {
-      let inspected;
-      try {
-        inspected = batchDiffs.map(diff => {
-          const journalEntry = journalEntryByDiffId.get(diff.id) || null;
-          const stagedHash = journalEntry?.stagedHash ?? diff.sha256_hash;
-          const originalHash = (journalEntry && 'originalHash' in journalEntry)
-            ? journalEntry.originalHash
-            : diff.original_sha256;
-          const originalContent = (journalEntry && 'originalContent' in journalEntry)
-            ? journalEntry.originalContent
-            : diff.original_content;
-          const fullPath = journalEntry?.fullPath || path.resolve(diff.project_path, diff.file_path);
-          const existedAtStage = (journalEntry && 'diskExisted' in journalEntry)
-            ? Boolean(journalEntry.diskExisted)
-            : (originalContent === '');
+    for (const taskId of candidateTaskIds) {
+      const taskRecovered = await withTaskApplyLock(taskId, async () => {
+        // Re-read authoritative active journal and staged diff rows strictly inside the per-task lock
+        const taskJournalRes = await queryFn(
+          `SELECT * FROM krusch_apply_journal WHERE task_id = $1 AND state = 'APPLYING' ORDER BY id ASC`,
+          [taskId]
+        );
+        const taskDiffRes = await queryFn(
+          `SELECT * FROM krusch_staged_diffs WHERE task_id = $1 AND status = 'APPLYING' ORDER BY id ASC`,
+          [taskId]
+        );
 
-          const { exists: diskExists, content: diskContent } = readTextIfExists(fullPath, fsOps);
-          const diskHash = diskExists
-            ? crypto.createHash('sha256').update(diskContent).digest('hex')
-            : null;
+        const batchDiffs = [...taskDiffRes.rows];
+        const seenDiffIds = new Set(batchDiffs.map(d => d.id));
+        const journalEntryByDiffId = new Map();
+        const ownedTempNamesByDiffId = new Map();
+        const missingDiffIds = new Set();
+        const journalDiffIdsByRowId = new Map();
 
-          const isRenamed = diskExists && diskHash === stagedHash;
-          const isUntouched = originalHash
-            ? (diskExists && diskHash === originalHash)
-            : (existedAtStage ? (diskExists && diskContent === '') : !diskExists);
-          const isDrift = !isRenamed && !isUntouched;
-
-          return {
-            diff,
-            journalEntry,
-            stagedHash,
-            originalHash,
-            originalContent,
-            existedAtStage,
-            fullPath,
-            diskExists,
-            diskHash,
-            isRenamed,
-            isUntouched,
-            isDrift
-          };
-        });
-
-        // Clean orphaned temp files for all files in this batch (propagating directory EIO/EACCES)
-        for (const item of inspected) {
-          cleanOrphanedTempFiles(item.fullPath, fsOps, { throwOnIoError: true });
-        }
-      } catch (inspectIoErr) {
-        try {
-          await queryFn(
-            `UPDATE krusch_apply_journal SET error_message = $1 WHERE task_id = $2 AND state = 'APPLYING'`,
-            [`COMPOUND_RECOVERY_IO_ERROR: ${inspectIoErr.message}`, taskId]
-          );
-        } catch (dbErr) {
-          console.error(`[KruschStateManager] Failed to update journal error_message during recovery inspection for task ${taskId}: ${dbErr.message}`);
-        }
-        try {
-          await queryFn(
-            `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
-             VALUES ($1, NULL, 'recovery_deferred_io_error', $2, NOW())`,
-            [taskId, JSON.stringify({ error: inspectIoErr.message, code: inspectIoErr.code || null, phase: 'inspect' })]
-          );
-        } catch (dbErr) {
-          console.error(`[KruschStateManager] Failed to record recovery_deferred_io_error event for task ${taskId}: ${dbErr.message}`);
-        }
-
-        if (options?.strict === true) {
-          throw inspectIoErr;
-        }
-        recovered.push({
-          taskId,
-          outcome: 'RECOVERY_DEFERRED_IO_ERROR',
-          error: inspectIoErr.message
-        });
-        continue;
-      }
-
-      const anyDrift = inspected.some(i => i.isDrift);
-      const allRenamed = inspected.every(i => i.isRenamed);
-      const allUntouched = inspected.every(i => i.isUntouched);
-
-      if (anyDrift) {
-        // Case 3: Drift detected on one or more files in the batch
-        const batchRecovered = [];
-        await withTxFn(async (client) => {
-          for (const item of inspected) {
-            if (item.isDrift) {
-              await client.query(`UPDATE krusch_staged_diffs SET status = 'REJECTED' WHERE id = $1`, [item.diff.id]);
-              await client.query(
-                `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
-                 VALUES ($1, NULL, 'drift_detected', $2, NOW())`,
-                [taskId, JSON.stringify({
-                  diffId: item.diff.id,
-                  filePath: item.diff.file_path,
-                  outcome: 'DRIFT_DETECTED_REJECTED',
-                  diskHash: item.diskHash,
-                  stagedHash: item.stagedHash,
-                  originalHash: item.originalHash,
-                  reason: 'Disk contents modified out-of-band during crash recovery'
-                })]
-              );
-              batchRecovered.push({ id: item.diff.id, filePath: item.diff.file_path, outcome: 'DRIFT_REJECTED' });
-            } else {
-              await client.query(`UPDATE krusch_staged_diffs SET status = 'PENDING' WHERE id = $1`, [item.diff.id]);
-              batchRecovered.push({ id: item.diff.id, filePath: item.diff.file_path, outcome: 'REVERTED_TO_PENDING' });
-            }
-          }
-          await client.query(
-            `UPDATE krusch_apply_journal
-             SET state = 'FAILED', completed_at = NOW(), error_message = COALESCE(error_message, 'Working tree drift detected during crash recovery')
-             WHERE task_id = $1 AND state = 'APPLYING'`,
-            [taskId]
-          );
-        });
-        recovered.push(...batchRecovered);
-      } else if (allRenamed) {
-        // Case 1: Complete rename across all files in the batch
-        const batchRecovered = [];
-        await withTxFn(async (client) => {
-          for (const item of inspected) {
-            await client.query(`UPDATE krusch_staged_diffs SET status = 'APPLIED', applied_at = NOW() WHERE id = $1`, [item.diff.id]);
-            await client.query(
-              `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
-               VALUES ($1, NULL, 'recovery_performed', $2, NOW())`,
-              [taskId, JSON.stringify({
-                diffId: item.diff.id,
-                filePath: item.diff.file_path,
-                outcome: 'MARKED_APPLIED',
-                reason: 'Live disk file matched staged content SHA-256'
-              })]
-            );
-            batchRecovered.push({ id: item.diff.id, filePath: item.diff.file_path, outcome: 'APPLIED' });
-          }
-          await client.query(
-            `UPDATE krusch_apply_journal SET state = 'APPLIED', completed_at = NOW(), error_message = NULL WHERE task_id = $1 AND state = 'APPLYING'`,
-            [taskId]
-          );
-        });
-        recovered.push(...batchRecovered);
-      } else if (allUntouched) {
-        // Case 2: No rename occurred across all files in the batch
-        const batchRecovered = [];
-        await withTxFn(async (client) => {
-          for (const item of inspected) {
-            await client.query(`UPDATE krusch_staged_diffs SET status = 'PENDING' WHERE id = $1`, [item.diff.id]);
-            await client.query(
-              `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
-               VALUES ($1, NULL, 'recovery_performed', $2, NOW())`,
-              [taskId, JSON.stringify({
-                diffId: item.diff.id,
-                filePath: item.diff.file_path,
-                outcome: 'REVERTED_TO_PENDING',
-                reason: 'Live disk file matched original base SHA-256; reverted to PENDING'
-              })]
-            );
-            batchRecovered.push({ id: item.diff.id, filePath: item.diff.file_path, outcome: 'REVERTED_TO_PENDING' });
-          }
-          await client.query(
-            `UPDATE krusch_apply_journal SET state = 'ROLLED_BACK', completed_at = NOW(), error_message = NULL WHERE task_id = $1 AND state = 'APPLYING'`,
-            [taskId]
-          );
-        });
-        recovered.push(...batchRecovered);
-      } else {
-        // Case 4: Partial batch crash! Some files were renamed, others were not.
-        // 1. First validate ALL base preimage hashes BEFORE mutating disk.
-        for (const item of inspected) {
-          if (item.isRenamed && item.originalHash) {
-            if (item.originalContent === null || item.originalContent === undefined) {
-              throw new Error(
-                `CORRUPT_BASE_PREIMAGE: missing original_content for recorded base SHA-256 (${item.originalHash}) on file '${item.diff.file_path}'`
-              );
-            }
-            const preimageHash = crypto.createHash('sha256').update(item.originalContent).digest('hex');
-            if (preimageHash !== item.originalHash) {
-              throw new Error(
-                `CORRUPT_BASE_PREIMAGE: stored original_content SHA-256 (${preimageHash}) does not match recorded base SHA-256 (${item.originalHash}) for file '${item.diff.file_path}'`
-              );
-            }
-          }
-        }
-
-        // 2. Perform ALL physical disk rollbacks before touching DB status.
-        try {
-          for (const item of inspected) {
-            if (item.isRenamed) {
-              if (item.originalHash || item.existedAtStage) {
-                atomicWriteFile(item.fullPath, item.originalContent ?? '', fsOps);
-              } else {
-                const unlinked = unlinkIfExists(item.fullPath, fsOps);
-                if (unlinked) {
-                  fsyncDirectory(path.dirname(item.fullPath), fsOps);
+        for (const journalRow of taskJournalRes.rows) {
+          const entries = parseJournalFiles(journalRow.files);
+          const rowDiffIds = [];
+          for (const entry of entries) {
+            if (entry && entry.diffId !== undefined && entry.diffId !== null) {
+              const idNum = Number(entry.diffId);
+              if (Number.isInteger(idNum)) {
+                rowDiffIds.push(idNum);
+                journalEntryByDiffId.set(idNum, entry);
+                if (entry.tempFileName) {
+                  if (!ownedTempNamesByDiffId.has(idNum)) {
+                    ownedTempNamesByDiffId.set(idNum, new Set());
+                  }
+                  ownedTempNamesByDiffId.get(idNum).add(entry.tempFileName);
+                }
+                if (!seenDiffIds.has(idNum)) {
+                  missingDiffIds.add(idNum);
                 }
               }
             }
           }
-        } catch (ioErr) {
-          // 3. Compound I/O fault during disk rollback: preserve APPLYING state so next recovery heals remaining files!
+          journalDiffIdsByRowId.set(journalRow.id, rowDiffIds);
+        }
+
+        if (missingDiffIds.size > 0) {
+          const extraRes = await queryFn(
+            `SELECT * FROM krusch_staged_diffs WHERE id = ANY($1::int[]) AND task_id = $2 ORDER BY id ASC`,
+            [Array.from(missingDiffIds), taskId]
+          );
+          for (const row of extraRes.rows) {
+            if (!seenDiffIds.has(row.id) && ['PENDING', 'APPLYING', 'APPLIED'].includes(row.status)) {
+              seenDiffIds.add(row.id);
+              batchDiffs.push(row);
+            }
+          }
+          batchDiffs.sort((a, b) => a.id - b.id);
+        }
+
+        // Close any orphaned active journal row for this task that has zero matching active staged diffs
+        if (batchDiffs.length === 0) {
+          for (const journalRow of taskJournalRes.rows) {
+            await queryFn(
+              `UPDATE krusch_apply_journal
+               SET state = 'ROLLED_BACK', completed_at = NOW(), error_message = COALESCE(error_message, 'Orphaned apply journal with no matching staged diffs')
+               WHERE id = $1 AND state = 'APPLYING'`,
+              [journalRow.id]
+            );
+          }
+          return [];
+        }
+
+        let inspected;
+        try {
+          inspected = batchDiffs.map(diff => {
+            const journalEntry = journalEntryByDiffId.get(diff.id) || null;
+            const stagedHash = journalEntry?.stagedHash ?? diff.sha256_hash;
+            const originalHash = (journalEntry && 'originalHash' in journalEntry)
+              ? journalEntry.originalHash
+              : diff.original_sha256;
+            const originalContent = (journalEntry && 'originalContent' in journalEntry)
+              ? journalEntry.originalContent
+              : diff.original_content;
+
+            // Recanonicalize target paths strictly against authoritative diff.project_path
+            const canonicalTarget = canonicalizePaths(diff.project_path, diff.file_path);
+            const authoritativeFullPath = path.resolve(canonicalTarget.projectPath, canonicalTarget.filePath);
+
+            if (journalEntry?.fullPath) {
+              const canonicalJournal = canonicalizePaths(canonicalTarget.projectPath, journalEntry.fullPath);
+              const journalFullPath = path.resolve(canonicalJournal.projectPath, canonicalJournal.filePath);
+              if (journalFullPath !== authoritativeFullPath) {
+                const escErr = new Error(
+                  `JOURNAL_PATH_ESCAPE: journal fullPath '${journalEntry.fullPath}' does not match authoritative diff path '${authoritativeFullPath}'.`
+                );
+                escErr.code = 'JOURNAL_PATH_ESCAPE';
+                throw escErr;
+              }
+            }
+
+            const existedAtStage = (journalEntry && 'diskExisted' in journalEntry)
+              ? Boolean(journalEntry.diskExisted)
+              : (originalContent === '');
+
+            const { exists: diskExists, content: diskContent } = readTextIfExists(authoritativeFullPath, fsOps);
+            const diskHash = diskExists
+              ? crypto.createHash('sha256').update(diskContent).digest('hex')
+              : null;
+
+            const isRenamed = diskExists && diskHash === stagedHash;
+            const isUntouched = originalHash
+              ? (diskExists && diskHash === originalHash)
+              : (existedAtStage ? (diskExists && diskContent === '') : !diskExists);
+            const isDrift = !isRenamed && !isUntouched;
+            const ownedTempNames = ownedTempNamesByDiffId.get(diff.id) || null;
+
+            return {
+              diff,
+              journalEntry,
+              stagedHash,
+              originalHash,
+              originalContent,
+              existedAtStage,
+              fullPath: authoritativeFullPath,
+              diskExists,
+              diskHash,
+              isRenamed,
+              isUntouched,
+              isDrift,
+              ownedTempNames,
+              originalMode: typeof journalEntry?.originalMode === 'number'
+                ? journalEntry.originalMode
+                : (diskExists ? readFileModeIfExists(authoritativeFullPath, fsOps) : null)
+            };
+          });
+
+          // Clean orphaned temp files for all files in this batch (propagating directory EIO/EACCES)
+          for (const item of inspected) {
+            cleanOrphanedTempFiles(item.fullPath, fsOps, {
+              throwOnIoError: true,
+              ownedTempNames: item.ownedTempNames
+            });
+          }
+        } catch (inspectIoErr) {
+          if (inspectIoErr?.code === 'JOURNAL_PATH_ESCAPE' || /traverses outside project root/i.test(inspectIoErr?.message || '')) {
+            throw inspectIoErr;
+          }
           try {
             await queryFn(
               `UPDATE krusch_apply_journal SET error_message = $1 WHERE task_id = $2 AND state = 'APPLYING'`,
-              [`COMPOUND_RECOVERY_IO_ERROR: ${ioErr.message}`, taskId]
+              [`COMPOUND_RECOVERY_IO_ERROR: ${inspectIoErr.message}`, taskId]
             );
           } catch (dbErr) {
-            console.error(`[KruschStateManager] Failed to update journal error_message during recovery for task ${taskId}: ${dbErr.message}`);
+            console.error(`[KruschStateManager] Failed to update journal error_message during recovery inspection for task ${taskId}: ${dbErr.message}`);
           }
           try {
             await queryFn(
               `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
                VALUES ($1, NULL, 'recovery_deferred_io_error', $2, NOW())`,
-              [taskId, JSON.stringify({ error: ioErr.message, code: ioErr.code || null, phase: 'rollback' })]
+              [taskId, JSON.stringify({ error: inspectIoErr.message, code: inspectIoErr.code || null, phase: 'inspect' })]
             );
           } catch (dbErr) {
             console.error(`[KruschStateManager] Failed to record recovery_deferred_io_error event for task ${taskId}: ${dbErr.message}`);
           }
 
           if (options?.strict === true) {
-            throw ioErr;
+            throw inspectIoErr;
           }
-          recovered.push({
+          return [{
             taskId,
             outcome: 'RECOVERY_DEFERRED_IO_ERROR',
-            error: ioErr.message
-          });
-          continue;
+            error: inspectIoErr.message
+          }];
         }
 
-        // 4. Commit PENDING status + ROLLED_BACK journal atomically after all disk rollbacks succeed.
-        const batchRecovered = [];
-        await withTxFn(async (client) => {
-          for (const item of inspected) {
-            await client.query(`UPDATE krusch_staged_diffs SET status = 'PENDING' WHERE id = $1`, [item.diff.id]);
-            await client.query(
-              `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
-               VALUES ($1, NULL, 'recovery_performed', $2, NOW())`,
-              [taskId, JSON.stringify({
-                diffId: item.diff.id,
-                filePath: item.diff.file_path,
-                outcome: 'BATCH_ROLLBACK_REVERTED_TO_PENDING',
-                wasRenamed: item.isRenamed,
-                reason: 'Partial batch apply detected on crash recovery; atomically rolled back renamed files to base content'
-              })]
-            );
-            batchRecovered.push({
-              id: item.diff.id,
-              filePath: item.diff.file_path,
-              outcome: 'BATCH_ROLLBACK_REVERTED_TO_PENDING'
-            });
+        const anyDrift = inspected.some(i => i.isDrift);
+        const allRenamed = inspected.every(i => i.isRenamed);
+        const allUntouched = inspected.every(i => i.isUntouched);
+
+        if (anyDrift) {
+          // Case 3: Drift detected on one or more files in the batch.
+          // First roll back any verified renamed files so partial renames are never stranded,
+          // while preserving drifted files untouched and marking them REJECTED.
+          validateBasePreimagesForRollback(inspected);
+          try {
+            rollbackRenamedDiskItems(inspected, fsOps);
+          } catch (ioErr) {
+            try {
+              await queryFn(
+                `UPDATE krusch_apply_journal SET error_message = $1 WHERE task_id = $2 AND state = 'APPLYING'`,
+                [`COMPOUND_RECOVERY_IO_ERROR: ${ioErr.message}`, taskId]
+              );
+            } catch (dbErr) {
+              console.error(`[KruschStateManager] Failed to update journal error_message during drift rollback for task ${taskId}: ${dbErr.message}`);
+            }
+            try {
+              await queryFn(
+                `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
+                 VALUES ($1, NULL, 'recovery_deferred_io_error', $2, NOW())`,
+                [taskId, JSON.stringify({ error: ioErr.message, code: ioErr.code || null, phase: 'drift_rollback' })]
+              );
+            } catch (dbErr) {
+              console.error(`[KruschStateManager] Failed to record recovery_deferred_io_error event for task ${taskId}: ${dbErr.message}`);
+            }
+
+            if (options?.strict === true) {
+              throw ioErr;
+            }
+            return [{
+              taskId,
+              outcome: 'RECOVERY_DEFERRED_IO_ERROR',
+              error: ioErr.message
+            }];
           }
-          await client.query(
-            `UPDATE krusch_apply_journal SET state = 'ROLLED_BACK', completed_at = NOW(), error_message = NULL WHERE task_id = $1 AND state = 'APPLYING'`,
-            [taskId]
-          );
-        });
-        recovered.push(...batchRecovered);
+
+          const batchRecovered = [];
+          await withTxFn(async (client) => {
+            for (const item of inspected) {
+              if (item.isDrift) {
+                await client.query(`UPDATE krusch_staged_diffs SET status = 'REJECTED' WHERE id = $1`, [item.diff.id]);
+                await client.query(
+                  `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
+                   VALUES ($1, NULL, 'drift_detected', $2, NOW())`,
+                  [taskId, JSON.stringify({
+                    diffId: item.diff.id,
+                    filePath: item.diff.file_path,
+                    outcome: 'DRIFT_DETECTED_REJECTED',
+                    diskHash: item.diskHash,
+                    stagedHash: item.stagedHash,
+                    originalHash: item.originalHash,
+                    reason: 'Disk contents modified out-of-band during crash recovery'
+                  })]
+                );
+                batchRecovered.push({ id: item.diff.id, filePath: item.diff.file_path, outcome: 'DRIFT_REJECTED' });
+              } else {
+                await client.query(`UPDATE krusch_staged_diffs SET status = 'PENDING' WHERE id = $1`, [item.diff.id]);
+                if (item.isRenamed) {
+                  await client.query(
+                    `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
+                     VALUES ($1, NULL, 'recovery_performed', $2, NOW())`,
+                    [taskId, JSON.stringify({
+                      diffId: item.diff.id,
+                      filePath: item.diff.file_path,
+                      outcome: 'BATCH_ROLLBACK_REVERTED_TO_PENDING',
+                      wasRenamed: true,
+                      reason: 'Peer file drifted during crash recovery; verified renamed file rolled back to base preimage'
+                    })]
+                  );
+                }
+                batchRecovered.push({ id: item.diff.id, filePath: item.diff.file_path, outcome: 'REVERTED_TO_PENDING' });
+              }
+            }
+            await client.query(
+              `UPDATE krusch_apply_journal
+               SET state = 'FAILED', completed_at = NOW(), error_message = COALESCE(error_message, 'Working tree drift detected during crash recovery')
+               WHERE task_id = $1 AND state = 'APPLYING'`,
+              [taskId]
+            );
+          });
+          return batchRecovered;
+        } else if (allRenamed) {
+          // Case 1: Complete rename across all files in the batch
+          const batchRecovered = [];
+          await withTxFn(async (client) => {
+            for (const item of inspected) {
+              await client.query(`UPDATE krusch_staged_diffs SET status = 'APPLIED', applied_at = NOW() WHERE id = $1`, [item.diff.id]);
+              await client.query(
+                `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
+                 VALUES ($1, NULL, 'recovery_performed', $2, NOW())`,
+                [taskId, JSON.stringify({
+                  diffId: item.diff.id,
+                  filePath: item.diff.file_path,
+                  outcome: 'MARKED_APPLIED',
+                  reason: 'Live disk file matched staged content SHA-256'
+                })]
+              );
+              batchRecovered.push({ id: item.diff.id, filePath: item.diff.file_path, outcome: 'APPLIED' });
+            }
+            await client.query(
+              `UPDATE krusch_apply_journal SET state = 'APPLIED', completed_at = NOW(), error_message = NULL WHERE task_id = $1 AND state = 'APPLYING'`,
+              [taskId]
+            );
+          });
+          return batchRecovered;
+        } else if (allUntouched) {
+          // Case 2: No rename occurred across all files in the batch
+          const batchRecovered = [];
+          await withTxFn(async (client) => {
+            for (const item of inspected) {
+              await client.query(`UPDATE krusch_staged_diffs SET status = 'PENDING' WHERE id = $1`, [item.diff.id]);
+              await client.query(
+                `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
+                 VALUES ($1, NULL, 'recovery_performed', $2, NOW())`,
+                [taskId, JSON.stringify({
+                  diffId: item.diff.id,
+                  filePath: item.diff.file_path,
+                  outcome: 'REVERTED_TO_PENDING',
+                  reason: 'Live disk file matched original base SHA-256; reverted to PENDING'
+                })]
+              );
+              batchRecovered.push({ id: item.diff.id, filePath: item.diff.file_path, outcome: 'REVERTED_TO_PENDING' });
+            }
+            await client.query(
+              `UPDATE krusch_apply_journal SET state = 'ROLLED_BACK', completed_at = NOW(), error_message = NULL WHERE task_id = $1 AND state = 'APPLYING'`,
+              [taskId]
+            );
+          });
+          return batchRecovered;
+        } else {
+          // Case 4: Partial batch crash! Some files were renamed, others were not.
+          // 1. First validate ALL base preimage hashes BEFORE mutating disk.
+          validateBasePreimagesForRollback(inspected);
+
+          // 2. Perform ALL physical disk rollbacks before touching DB status.
+          try {
+            rollbackRenamedDiskItems(inspected, fsOps);
+          } catch (ioErr) {
+            // 3. Compound I/O fault during disk rollback: preserve APPLYING state so next recovery heals remaining files!
+            try {
+              await queryFn(
+                `UPDATE krusch_apply_journal SET error_message = $1 WHERE task_id = $2 AND state = 'APPLYING'`,
+                [`COMPOUND_RECOVERY_IO_ERROR: ${ioErr.message}`, taskId]
+              );
+            } catch (dbErr) {
+              console.error(`[KruschStateManager] Failed to update journal error_message during recovery for task ${taskId}: ${dbErr.message}`);
+            }
+            try {
+              await queryFn(
+                `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
+                 VALUES ($1, NULL, 'recovery_deferred_io_error', $2, NOW())`,
+                [taskId, JSON.stringify({ error: ioErr.message, code: ioErr.code || null, phase: 'rollback' })]
+              );
+            } catch (dbErr) {
+              console.error(`[KruschStateManager] Failed to record recovery_deferred_io_error event for task ${taskId}: ${dbErr.message}`);
+            }
+
+            if (options?.strict === true) {
+              throw ioErr;
+            }
+            return [{
+              taskId,
+              outcome: 'RECOVERY_DEFERRED_IO_ERROR',
+              error: ioErr.message
+            }];
+          }
+
+          // 4. Commit PENDING status + ROLLED_BACK journal atomically after all disk rollbacks succeed.
+          const batchRecovered = [];
+          await withTxFn(async (client) => {
+            for (const item of inspected) {
+              await client.query(`UPDATE krusch_staged_diffs SET status = 'PENDING' WHERE id = $1`, [item.diff.id]);
+              await client.query(
+                `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
+                 VALUES ($1, NULL, 'recovery_performed', $2, NOW())`,
+                [taskId, JSON.stringify({
+                  diffId: item.diff.id,
+                  filePath: item.diff.file_path,
+                  outcome: 'BATCH_ROLLBACK_REVERTED_TO_PENDING',
+                  wasRenamed: item.isRenamed,
+                  reason: 'Partial batch apply detected on crash recovery; atomically rolled back renamed files to base content'
+                })]
+              );
+              batchRecovered.push({
+                id: item.diff.id,
+                filePath: item.diff.file_path,
+                outcome: 'BATCH_ROLLBACK_REVERTED_TO_PENDING'
+              });
+            }
+            await client.query(
+              `UPDATE krusch_apply_journal SET state = 'ROLLED_BACK', completed_at = NOW(), error_message = NULL WHERE task_id = $1 AND state = 'APPLYING'`,
+              [taskId]
+            );
+          });
+          return batchRecovered;
+        }
+      }, options);
+
+      if (taskRecovered && taskRecovered.length > 0) {
+        recovered.push(...taskRecovered);
       }
     }
 
@@ -1093,215 +1425,604 @@ export class KruschStateManager {
    * tempfile fsync, parent directory fsync, and compound-fault-safe rollback.
    */
   static async applyDiffBatch(taskId, diffIds = null, projectPath = null, options = {}) {
-    const fsOps = options?.fsOps || fs;
-    const queryFn = options?.queryFn || query;
-    const withTxFn = options?.withTransactionFn || withTransaction;
+    return await withTaskApplyLock(taskId, async () => {
+      const fsOps = options?.fsOps || fs;
+      const queryFn = options?.queryFn || query;
+      const withTxFn = options?.withTransactionFn || withTransaction;
 
-    const task = await KruschStateManager.getTask(taskId);
-    if (!task) throw new Error(`Task '${taskId}' not found.`);
+      const task = await KruschStateManager.getTask(taskId);
+      if (!task) throw new Error(`Task '${taskId}' not found.`);
 
-    if (task.phase !== 'APPROVAL_GATE') {
-      throw new Error(`Cannot apply staged diffs: Task '${taskId}' is in '${task.phase}' phase (must be APPROVAL_GATE).`);
-    }
+      if (task.phase !== 'APPROVAL_GATE') {
+        throw new Error(`Cannot apply staged diffs: Task '${taskId}' is in '${task.phase}' phase (must be APPROVAL_GATE).`);
+      }
 
-    const latestVerif = await KruschStateManager.getLatestVerificationRun(taskId);
-    if (!latestVerif || !latestVerif.passed || latestVerif.exit_code !== 0) {
-      throw new Error(`Refusing to apply diffs: Ground-truth verification is failing (Exit code: ${latestVerif?.exit_code ?? 'none'}).`);
-    }
+      const latestVerif = await KruschStateManager.getLatestVerificationRun(taskId);
+      if (!latestVerif || !latestVerif.passed || latestVerif.exit_code !== 0) {
+        throw new Error(`Refusing to apply diffs: Ground-truth verification is failing (Exit code: ${latestVerif?.exit_code ?? 'none'}).`);
+      }
 
-    const baseProject = projectPath || task.project_path || process.cwd();
-    const canonicalBaseProject = canonicalizePaths(baseProject, '.').projectPath;
-
-    // Pre-flight compound-recovery check: reconcile any residual APPLYING rows or journal entries from a prior crash/compound-rollback failure
-    let promotedInPreFlight = [];
-    const inFlightRes = await queryFn(
-      `SELECT id FROM krusch_staged_diffs WHERE task_id = $1 AND status = 'APPLYING' ORDER BY id ASC`,
-      [taskId]
-    );
-    const inFlightJournalRes = await queryFn(
-      `SELECT id, files FROM krusch_apply_journal WHERE task_id = $1 AND state = 'APPLYING' ORDER BY id ASC`,
-      [taskId]
-    );
-    if (inFlightRes.rows.length > 0 || inFlightJournalRes.rows.length > 0) {
-      const inFlightIds = new Set(inFlightRes.rows.map(r => r.id));
-      for (const jRow of inFlightJournalRes.rows) {
-        for (const entry of parseJournalFiles(jRow.files)) {
-          if (entry && entry.diffId !== undefined && entry.diffId !== null) {
-            const idNum = Number(entry.diffId);
-            if (Number.isInteger(idNum)) {
-              inFlightIds.add(idNum);
-            }
-          }
+      const canonicalTaskProject = canonicalizePaths(task.project_path || process.cwd(), '.').projectPath;
+      if (projectPath) {
+        const canonicalRequestedProject = canonicalizePaths(projectPath, '.').projectPath;
+        if (canonicalRequestedProject !== canonicalTaskProject) {
+          const mismatchErr = new Error(
+            `PROJECT_PATH_MISMATCH: requested projectPath '${canonicalRequestedProject}' does not match task '${taskId}' project_path '${canonicalTaskProject}'.`
+          );
+          mismatchErr.code = 'PROJECT_PATH_MISMATCH';
+          throw mismatchErr;
         }
       }
-      const rec = await KruschStateManager.recoverInFlightApplies(canonicalBaseProject, { ...options, strict: true });
-      promotedInPreFlight = rec.filter(
-        r => r.outcome === 'APPLIED' && inFlightIds.has(r.id) && (!diffIds || diffIds.includes(r.id))
+      const canonicalBaseProject = canonicalTaskProject;
+
+      // Pre-flight compound-recovery check: reconcile any residual APPLYING rows or journal entries for this task
+      let promotedInPreFlight = [];
+      const inFlightRes = await queryFn(
+        `SELECT id FROM krusch_staged_diffs WHERE task_id = $1 AND status = 'APPLYING' ORDER BY id ASC`,
+        [taskId]
       );
-    }
-
-    // Refuse apply if any requested or active diff is REJECTED
-    if (diffIds && diffIds.length > 0) {
-      const explicitRows = await queryFn(`SELECT id, status, file_path FROM krusch_staged_diffs WHERE id = ANY($1::int[])`, [diffIds]);
-      const rejected = explicitRows.rows.find(r => r.status === 'REJECTED');
-      if (rejected) {
-        throw new Error(`Refusing to apply diff ${rejected.id} for '${rejected.file_path}': staged diff has been REJECTED (e.g. working tree drift detected). It must be re-staged and re-verified.`);
-      }
-    } else {
-      const rejectedRows = await queryFn(`SELECT id, status, file_path FROM krusch_staged_diffs WHERE task_id = $1 AND status = 'REJECTED'`, [taskId]);
-      if (rejectedRows.rows.length > 0) {
-        throw new Error(`Refusing to apply diffs: Task '${taskId}' has ${rejectedRows.rows.length} REJECTED staged diff(s) (e.g. '${rejectedRows.rows[0].file_path}'). Modifications must be re-staged and re-verified before applying.`);
-      }
-    }
-
-    const pendingRes = await queryFn(
-      `SELECT * FROM krusch_staged_diffs WHERE task_id = $1 AND status = 'PENDING' ORDER BY id ASC`,
-      [taskId]
-    );
-    const pendingDiffs = pendingRes.rows;
-    const targets = diffIds
-      ? pendingDiffs.filter(d => diffIds.includes(d.id))
-      : pendingDiffs;
-
-    if (targets.length === 0) {
-      if (promotedInPreFlight.length > 0) {
-        return {
-          status: 'APPLIED',
-          appliedCount: promotedInPreFlight.length,
-          diffs: promotedInPreFlight.map(r => ({ id: r.id, filePath: r.filePath }))
-        };
-      }
-      return { status: 'NOOP', appliedCount: 0, message: 'No pending staged diffs to apply.' };
-    }
-
-    // Step 1: Pre-Commit Drift Detection across ALL target files before mutating disk
-    const verifiedTargets = [];
-    for (const diff of targets) {
-      const canonical = canonicalizePaths(baseProject, diff.file_path);
-      const fullPath = path.resolve(canonical.projectPath, canonical.filePath);
-      const targetDir = path.dirname(fullPath);
-
-      const { exists: diskExists, content: diskContent } = readTextIfExists(fullPath, fsOps);
-      const diskHash = diskExists
-        ? crypto.createHash('sha256').update(diskContent).digest('hex')
-        : null;
-
-      const expectedHash = diff.original_sha256 || null;
-      if (diskHash !== expectedHash) {
-        await queryFn(
-          `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
-           VALUES ($1, NULL, 'drift_detected', $2, NOW())`,
-          [taskId, JSON.stringify({
-            diffId: diff.id,
-            filePath: diff.file_path,
-            expectedHash,
-            currentDiskHash: diskHash
-          })]
-        );
-        const driftErr = new Error(
-          `Refusing to apply staged diff to disk: working tree file '${diff.file_path}' was modified after diff was staged. Expected base hash: ${expectedHash || 'none'}, current disk hash: ${diskHash || 'none'}. Staged diff must be rebased and re-verified.`
-        );
-        driftErr.code = 'WORKING_TREE_DRIFT_DETECTED';
-        throw driftErr;
-      }
-
-      verifiedTargets.push({
-        diff,
-        fullPath,
-        targetDir,
-        originalContent: diskContent,
-        diskExisted: diskExists
-      });
-    }
-
-    // Step 2: Write temporary sibling files and fsync to storage media (closing fd & unlinking all temp files on error)
-    const preparedFiles = [];
-    try {
-      for (const item of verifiedTargets) {
-        fsOps.mkdirSync(item.targetDir, { recursive: true });
-        const randSuffix = crypto.randomBytes(4).toString('hex');
-        const tempPath = path.resolve(item.targetDir, `.${path.basename(item.fullPath)}.krusch-tmp-${Date.now()}-${randSuffix}`);
-        const fd = fsOps.openSync(tempPath, 'w');
-        try {
-          let writeErr = null;
-          try {
-            writeAllSync(fd, item.diff.staged_content, tempPath, fsOps);
-            fsOps.fsyncSync(fd);
-          } catch (err) {
-            writeErr = err;
-            throw err;
-          } finally {
-            try {
-              fsOps.closeSync(fd);
-            } catch (closeErr) {
-              if (!writeErr) {
-                throw closeErr;
+      const inFlightJournalRes = await queryFn(
+        `SELECT id, files FROM krusch_apply_journal WHERE task_id = $1 AND state = 'APPLYING' ORDER BY id ASC`,
+        [taskId]
+      );
+      if (inFlightRes.rows.length > 0 || inFlightJournalRes.rows.length > 0) {
+        const inFlightIds = new Set(inFlightRes.rows.map(r => r.id));
+        for (const jRow of inFlightJournalRes.rows) {
+          for (const entry of parseJournalFiles(jRow.files)) {
+            if (entry && entry.diffId !== undefined && entry.diffId !== null) {
+              const idNum = Number(entry.diffId);
+              if (Number.isInteger(idNum)) {
+                inFlightIds.add(idNum);
               }
-              console.warn(`[KruschStateManager] Failed to close temp fd for ${tempPath}: ${closeErr.message}`);
             }
           }
-        } catch (tempErr) {
-          try {
-            fsOps.unlinkSync(tempPath);
-          } catch (unlinkErr) {
-            if (unlinkErr && unlinkErr.code !== 'ENOENT') {
-              console.warn(`[KruschStateManager] Failed to unlink failed temp file ${tempPath}: ${unlinkErr.message}`);
+        }
+        const rec = await KruschStateManager.recoverInFlightApplies(canonicalBaseProject, {
+          ...options,
+          strict: true,
+          taskId,
+          _heldTaskLockId: taskId
+        });
+        promotedInPreFlight = rec.filter(
+          r => r.outcome === 'APPLIED' && inFlightIds.has(r.id) && (!diffIds || diffIds.includes(r.id))
+        );
+      }
+
+      // Refuse apply if any requested or active diff is REJECTED (scoped to task_id)
+      if (diffIds && diffIds.length > 0) {
+        const explicitRows = await queryFn(
+          `SELECT id, status, file_path FROM krusch_staged_diffs WHERE id = ANY($1::int[]) AND task_id = $2`,
+          [diffIds, taskId]
+        );
+        const rejected = explicitRows.rows.find(r => r.status === 'REJECTED');
+        if (rejected) {
+          throw new Error(`Refusing to apply diff ${rejected.id} for '${rejected.file_path}': staged diff has been REJECTED (e.g. working tree drift detected). It must be re-staged and re-verified.`);
+        }
+      } else {
+        const rejectedRows = await queryFn(
+          `SELECT id, status, file_path FROM krusch_staged_diffs WHERE task_id = $1 AND status = 'REJECTED'`,
+          [taskId]
+        );
+        if (rejectedRows.rows.length > 0) {
+          throw new Error(`Refusing to apply diffs: Task '${taskId}' has ${rejectedRows.rows.length} REJECTED staged diff(s) (e.g. '${rejectedRows.rows[0].file_path}'). Modifications must be re-staged and re-verified before applying.`);
+        }
+      }
+
+      const pendingRes = await queryFn(
+        `SELECT * FROM krusch_staged_diffs WHERE task_id = $1 AND status = 'PENDING' ORDER BY id ASC`,
+        [taskId]
+      );
+      const pendingDiffs = pendingRes.rows;
+      const targets = diffIds
+        ? pendingDiffs.filter(d => diffIds.includes(d.id))
+        : pendingDiffs;
+
+      if (targets.length === 0) {
+        if (promotedInPreFlight.length > 0) {
+          return {
+            status: 'APPLIED',
+            appliedCount: promotedInPreFlight.length,
+            diffs: promotedInPreFlight.map(r => ({ id: r.id, filePath: r.filePath }))
+          };
+        }
+        return { status: 'NOOP', appliedCount: 0, message: 'No pending staged diffs to apply.' };
+      }
+
+      // Verification freshness check:
+      // 1. If latestVerif recorded a non-empty file_manifest, verify every target diff matches it.
+      const manifestEntries = Array.isArray(latestVerif.file_manifest)
+        ? latestVerif.file_manifest
+        : (typeof latestVerif.file_manifest === 'string'
+          ? (() => { try { const p = JSON.parse(latestVerif.file_manifest); return Array.isArray(p) ? p : []; } catch { return []; } })()
+          : []);
+      if (manifestEntries.length > 0) {
+        const manifestMap = new Map();
+        for (const entry of manifestEntries) {
+          const entryPath = entry?.path || entry?.filePath || entry?.file_path;
+          const entrySha = entry?.sha256 || entry?.sha256_hash;
+          if (entryPath && entrySha) {
+            manifestMap.set(entryPath, entrySha);
+          }
+        }
+        if (manifestMap.size > 0) {
+          for (const diff of targets) {
+            const expectedSha = manifestMap.get(diff.file_path);
+            if (!expectedSha || expectedSha !== diff.sha256_hash) {
+              const staleErr = new Error(
+                `VERIFICATION_STALE: staged diff ${diff.id} for '${diff.file_path}' (hash ${diff.sha256_hash}) does not match verification run #${latestVerif.id} manifest.`
+              );
+              staleErr.code = 'VERIFICATION_STALE';
+              throw staleErr;
             }
           }
-          throw tempErr;
+        }
+      }
+
+      // 2. Reject if any target diff was re-staged with modified bytes after latestVerif (works even with no manifest).
+      const targetIdSet = new Set(targets.map(d => d.id));
+      const restageRes = await queryFn(
+        `SELECT payload FROM krusch_events WHERE task_id = $1 AND event_type = 'diff_restaged' ORDER BY id DESC`,
+        [taskId]
+      );
+      for (const ev of (restageRes.rows || [])) {
+        const payload = typeof ev.payload === 'string'
+          ? (() => { try { return JSON.parse(ev.payload); } catch { return null; } })()
+          : ev.payload;
+        if (!payload) continue;
+        const evDiffId = Number(payload.diffId);
+        if (!targetIdSet.has(evDiffId)) continue;
+        const verifAtRestage = payload.latestVerificationRunId;
+        if (verifAtRestage !== null && verifAtRestage !== undefined && Number(latestVerif.id) <= Number(verifAtRestage)) {
+          const staleErr = new Error(
+            `VERIFICATION_STALE: staged diff ${evDiffId} for '${payload.filePath}' was modified after verification run #${latestVerif.id}. Re-run verification before applying.`
+          );
+          staleErr.code = 'VERIFICATION_STALE';
+          throw staleErr;
+        }
+      }
+
+      // Step 1: Pre-Commit integrity & drift detection across ALL target files before mutating disk
+      const verifiedTargets = [];
+      for (const diff of targets) {
+        if (diff.project_path) {
+          const canonicalDiffProject = canonicalizePaths(diff.project_path, '.').projectPath;
+          if (canonicalDiffProject !== canonicalBaseProject) {
+            const mismatchErr = new Error(
+              `PROJECT_PATH_MISMATCH: diff ${diff.id} project_path '${canonicalDiffProject}' does not match task '${taskId}' project_path '${canonicalBaseProject}'.`
+            );
+            mismatchErr.code = 'PROJECT_PATH_MISMATCH';
+            throw mismatchErr;
+          }
         }
 
-        preparedFiles.push({
-          diff: item.diff,
-          tempPath,
-          fullPath: item.fullPath,
-          originalContent: item.originalContent,
-          diskExisted: item.diskExisted
+        const computedStagedHash = crypto.createHash('sha256').update(diff.staged_content ?? '').digest('hex');
+        if (diff.sha256_hash && computedStagedHash !== diff.sha256_hash) {
+          const corruptErr = new Error(
+            `CORRUPT_STAGED_CONTENT: staged_content SHA-256 (${computedStagedHash}) does not match stored sha256_hash (${diff.sha256_hash}) for file '${diff.file_path}'.`
+          );
+          corruptErr.code = 'CORRUPT_STAGED_CONTENT';
+          throw corruptErr;
+        }
+
+        const canonical = canonicalizePaths(canonicalBaseProject, diff.file_path);
+        const fullPath = path.resolve(canonical.projectPath, canonical.filePath);
+        const targetDir = path.dirname(fullPath);
+
+        const { exists: diskExists, content: diskContent } = readTextIfExists(fullPath, fsOps);
+        const originalMode = diskExists ? readFileModeIfExists(fullPath, fsOps) : null;
+        const diskHash = diskExists
+          ? crypto.createHash('sha256').update(diskContent).digest('hex')
+          : null;
+
+        const expectedHash = diff.original_sha256 || null;
+        if (diskHash !== expectedHash) {
+          await queryFn(
+            `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
+             VALUES ($1, NULL, 'drift_detected', $2, NOW())`,
+            [taskId, JSON.stringify({
+              diffId: diff.id,
+              filePath: diff.file_path,
+              expectedHash,
+              currentDiskHash: diskHash
+            })]
+          );
+          const driftErr = new Error(
+            `Refusing to apply staged diff to disk: working tree file '${diff.file_path}' was modified after diff was staged. Expected base hash: ${expectedHash || 'none'}, current disk hash: ${diskHash || 'none'}. Staged diff must be rebased and re-verified.`
+          );
+          driftErr.code = 'WORKING_TREE_DRIFT_DETECTED';
+          throw driftErr;
+        }
+
+        verifiedTargets.push({
+          diff,
+          fullPath,
+          targetDir,
+          stagedHash: computedStagedHash,
+          originalContent: diskContent,
+          originalMode,
+          diskExisted: diskExists
         });
       }
-    } catch (prepErr) {
-      for (const prep of preparedFiles) {
-        try {
-          fsOps.unlinkSync(prep.tempPath);
-        } catch (unlinkErr) {
-          if (unlinkErr && unlinkErr.code !== 'ENOENT') {
-            console.warn(`[KruschStateManager] Failed to unlink prepared temp file ${prep.tempPath}: ${unlinkErr.message}`);
+
+      // Step 2: Write temporary sibling files and fsync to storage media (closing fd & unlinking all temp files on error)
+      const preparedFiles = [];
+      try {
+        for (const item of verifiedTargets) {
+          fsOps.mkdirSync(item.targetDir, { recursive: true });
+          const randSuffix = crypto.randomBytes(4).toString('hex');
+          const tempFileName = `.${path.basename(item.fullPath)}.krusch-tmp-${Date.now()}-${randSuffix}`;
+          const tempPath = path.resolve(item.targetDir, tempFileName);
+          const fd = fsOps.openSync(tempPath, 'w');
+          try {
+            let writeErr = null;
+            try {
+              writeAllSync(fd, item.diff.staged_content, tempPath, fsOps);
+              applyFileMode(fd, tempPath, item.originalMode, fsOps);
+              fsOps.fsyncSync(fd);
+            } catch (err) {
+              writeErr = err;
+              throw err;
+            } finally {
+              try {
+                fsOps.closeSync(fd);
+              } catch (closeErr) {
+                if (!writeErr) {
+                  throw closeErr;
+                }
+                console.warn(`[KruschStateManager] Failed to close temp fd for ${tempPath}: ${closeErr.message}`);
+              }
+            }
+          } catch (tempErr) {
+            try {
+              fsOps.unlinkSync(tempPath);
+            } catch (unlinkErr) {
+              if (unlinkErr && unlinkErr.code !== 'ENOENT') {
+                console.warn(`[KruschStateManager] Failed to unlink failed temp file ${tempPath}: ${unlinkErr.message}`);
+              }
+            }
+            throw tempErr;
+          }
+
+          preparedFiles.push({
+            diff: item.diff,
+            tempPath,
+            tempFileName,
+            fullPath: item.fullPath,
+            stagedHash: item.stagedHash,
+            originalContent: item.originalContent,
+            originalMode: item.originalMode,
+            diskExisted: item.diskExisted
+          });
+        }
+      } catch (prepErr) {
+        for (const prep of preparedFiles) {
+          try {
+            fsOps.unlinkSync(prep.tempPath);
+          } catch (unlinkErr) {
+            if (unlinkErr && unlinkErr.code !== 'ENOENT') {
+              console.warn(`[KruschStateManager] Failed to unlink prepared temp file ${prep.tempPath}: ${unlinkErr.message}`);
+            }
           }
         }
+        throw prepErr;
       }
-      throw prepErr;
-    }
 
-    const targetIds = targets.map(d => d.id);
+      const targetIds = targets.map(d => d.id);
+      const expectedById = new Map(verifiedTargets.map(v => [v.diff.id, v]));
 
-    // Step 3: Write durable Two-Phase Commit Apply Journal in PostgreSQL atomically with APPLYING status intent
-    const journalPayload = preparedFiles.map(f => ({
-      diffId: f.diff.id,
-      filePath: f.diff.file_path,
-      stagedHash: f.diff.sha256_hash,
-      originalHash: f.diff.original_sha256,
-      originalContent: f.originalContent ?? null,
-      diskExisted: Boolean(f.diskExisted),
-      fullPath: f.fullPath
-    }));
+      // Step 3: Write durable Two-Phase Commit Apply Journal in PostgreSQL atomically with APPLYING status intent
+      const journalPayload = preparedFiles.map(f => ({
+        diffId: f.diff.id,
+        filePath: f.diff.file_path,
+        stagedHash: f.stagedHash,
+        originalHash: f.diff.original_sha256,
+        originalContent: f.originalContent ?? null,
+        originalMode: f.originalMode,
+        diskExisted: Boolean(f.diskExisted),
+        fullPath: f.fullPath,
+        tempFileName: f.tempFileName
+      }));
 
-    const withJournalTxFn = options?.withJournalTransactionFn || withTransaction;
-    let journalId;
-    try {
-      await withJournalTxFn(async (client) => {
-        const journalRes = await client.query(`
-          INSERT INTO krusch_apply_journal (task_id, project_path, state, files, created_at)
-          VALUES ($1, $2, 'APPLYING', $3, NOW())
-          RETURNING id;
-        `, [taskId, canonicalBaseProject, JSON.stringify(journalPayload)]);
-        journalId = journalRes.rows[0]?.id;
+      const withJournalTxFn = options?.withJournalTransactionFn || withTransaction;
+      let journalId;
+      try {
+        await withJournalTxFn(async (client) => {
+          // Lock selected rows FOR UPDATE and revalidate status and hashes before recording journal intent
+          const lockedRes = await client.query(
+            `SELECT id, status, original_sha256, sha256_hash, project_path
+             FROM krusch_staged_diffs
+             WHERE id = ANY($1::int[]) AND task_id = $2
+             ORDER BY id ASC
+             FOR UPDATE`,
+            [targetIds, taskId]
+          );
+          if (lockedRes.rows.length !== targetIds.length) {
+            throw new Error(`CONCURRENCY_LEASE_CONFLICT: One or more staged diffs changed or were removed before apply journal commit for task '${taskId}'.`);
+          }
+          for (const row of lockedRes.rows) {
+            const expected = expectedById.get(row.id);
+            if (!expected) {
+              throw new Error(`CONCURRENCY_LEASE_CONFLICT: Unexpected diff ${row.id} locked during apply for task '${taskId}'.`);
+            }
+            if (row.status !== 'PENDING') {
+              throw new Error(`CONCURRENCY_LEASE_CONFLICT: Diff ${row.id} is '${row.status}' (expected 'PENDING') before apply journal commit.`);
+            }
+            if ((row.original_sha256 ?? null) !== (expected.diff.original_sha256 ?? null)) {
+              throw new Error(`CONCURRENCY_LEASE_CONFLICT: Diff ${row.id} original_sha256 changed before apply journal commit.`);
+            }
+            if ((row.sha256_hash ?? null) !== (expected.diff.sha256_hash ?? null)) {
+              throw new Error(`CONCURRENCY_LEASE_CONFLICT: Diff ${row.id} sha256_hash changed before apply journal commit.`);
+            }
+            if (row.project_path) {
+              const rowCanonical = canonicalizePaths(row.project_path, '.').projectPath;
+              if (rowCanonical !== canonicalBaseProject) {
+                throw new Error(`PROJECT_PATH_MISMATCH: Diff ${row.id} project_path changed before apply journal commit.`);
+              }
+            }
+          }
 
-        // Journal APPLYING intent on staged diffs
-        await client.query(`UPDATE krusch_staged_diffs SET status = 'APPLYING' WHERE id = ANY($1::int[])`, [targetIds]);
+          const journalRes = await client.query(`
+            INSERT INTO krusch_apply_journal (task_id, project_path, state, files, created_at)
+            VALUES ($1, $2, 'APPLYING', $3, NOW())
+            RETURNING id;
+          `, [taskId, canonicalBaseProject, JSON.stringify(journalPayload)]);
+          journalId = journalRes.rows[0]?.id;
+
+          // Journal APPLYING intent on staged diffs
+          const markApplyingRes = await client.query(
+            `UPDATE krusch_staged_diffs SET status = 'APPLYING' WHERE id = ANY($1::int[]) AND task_id = $2 AND status = 'PENDING'`,
+            [targetIds, taskId]
+          );
+          if (typeof markApplyingRes.rowCount === 'number' && markApplyingRes.rowCount !== targetIds.length) {
+            throw new Error(`CONCURRENCY_LEASE_CONFLICT: Expected to transition ${targetIds.length} PENDING diffs to APPLYING, updated ${markApplyingRes.rowCount}.`);
+          }
+          for (const diff of targets) {
+            await client.query(
+              `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
+               VALUES ($1, NULL, 'apply_started', $2, NOW())`,
+              [taskId, JSON.stringify({
+                diffId: diff.id,
+                filePath: diff.file_path,
+                journalId
+              })]
+            );
+          }
+        });
+      } catch (journalErr) {
+        for (const prep of preparedFiles) {
+          try {
+            fsOps.unlinkSync(prep.tempPath);
+          } catch (unlinkErr) {
+            if (unlinkErr && unlinkErr.code !== 'ENOENT') {
+              console.warn(`[KruschStateManager] Failed to unlink temp file ${prep.tempPath} after journal error: ${unlinkErr.message}`);
+            }
+          }
+        }
+        throw journalErr;
+      }
+
+      // Test hook for deterministic mid-apply crash testing before any rename (strictly test-only)
+      const allowHooks = process.env.NODE_ENV === 'test' ||
+        process.env.KRUSCH_ENABLE_TEST_HOOKS === '1' ||
+        process.env.KRUSCH_ENABLE_TEST_HOOKS === 'true' ||
+        process.env.npm_lifecycle_event === 'test';
+      if (allowHooks && process.env.KRUSCH_TEST_HOOK_PAUSE_BEFORE_RENAME) {
+        if (process.send) {
+          process.send({ readyForKill: true });
+        }
+        if (process.env.KRUSCH_TEST_HOOK_MARKER_FILE) {
+          try {
+            fsOps.writeFileSync(process.env.KRUSCH_TEST_HOOK_MARKER_FILE, 'ready', 'utf-8');
+          } catch (hookErr) {
+            console.warn(`[KruschStateManager] Test hook marker write failed: ${hookErr.message}`);
+          }
+        }
+        // Pause and await SIGKILL from parent test runner
+        await new Promise(resolve => setTimeout(resolve, 30000));
+      }
+
+      // Step 4: Atomic POSIX Rename for all files with compound-fault-safe rollback on failure
+      const renamedSoFar = [];
+      try {
+        for (const item of preparedFiles) {
+          fsOps.renameSync(item.tempPath, item.fullPath);
+          item.tempPath = null;
+          renamedSoFar.push(item);
+          fsyncDirectory(path.dirname(item.fullPath), fsOps);
+          await queryFn(
+            `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
+             VALUES ($1, NULL, 'apply_fsync', $2, NOW())`,
+            [taskId, JSON.stringify({
+              diffId: item.diff.id,
+              filePath: item.diff.file_path,
+              journalId
+            })]
+          );
+
+          // Test hook for deterministic mid-apply crash testing
+          if (allowHooks && process.env.KRUSCH_TEST_HOOK_PAUSE_AFTER_FIRST_RENAME && renamedSoFar.length === 1) {
+            if (process.send) {
+              process.send({ readyForKill: true });
+            }
+            if (process.env.KRUSCH_TEST_HOOK_MARKER_FILE) {
+              try {
+                fsOps.writeFileSync(process.env.KRUSCH_TEST_HOOK_MARKER_FILE, 'ready', 'utf-8');
+              } catch (hookErr) {
+                console.warn(`[KruschStateManager] Test hook marker write failed: ${hookErr.message}`);
+              }
+            }
+            if (process.env.KRUSCH_TEST_HOOK_SIMULATE_SIGKILL_IN_PROCESS === '1') {
+              return { abortedMidBatch: true, signal: 'SIGKILL' };
+            }
+            // Pause and await SIGKILL from parent test runner
+            await new Promise(resolve => setTimeout(resolve, 30000));
+          }
+        }
+      } catch (renameErr) {
+        const rollbackErrors = [];
+        for (const item of renamedSoFar) {
+          try {
+            // Verify current disk hash matches stagedHash before restoring preimage or unlinking
+            const { exists: curExists, content: curContent } = readTextIfExists(item.fullPath, fsOps);
+            const curHash = curExists
+              ? crypto.createHash('sha256').update(curContent).digest('hex')
+              : null;
+            if (curHash !== item.stagedHash) {
+              const alreadyOriginal = item.diskExisted
+                ? (curExists && curHash === (item.diff.original_sha256 || null))
+                : !curExists;
+              if (alreadyOriginal) {
+                continue;
+              }
+              rollbackErrors.push({
+                filePath: item.diff.file_path,
+                error: `ROLLBACK_DRIFT_DETECTED: disk file changed externally during rollback (expected ${item.stagedHash}, found ${curHash || 'absent'})`,
+                code: 'ROLLBACK_DRIFT_DETECTED'
+              });
+              continue;
+            }
+
+            if (item.diskExisted) {
+              atomicWriteFile(
+                item.fullPath,
+                item.originalContent ?? '',
+                fsOps,
+                typeof item.originalMode === 'number' ? { mode: item.originalMode } : undefined
+              );
+            } else {
+              const unlinked = unlinkIfExists(item.fullPath, fsOps);
+              if (unlinked) {
+                fsyncDirectory(path.dirname(item.fullPath), fsOps);
+              }
+            }
+          } catch (rbErr) {
+            if (rbErr?.code !== 'ENOENT') {
+              rollbackErrors.push({
+                filePath: item.diff.file_path,
+                error: rbErr.message,
+                code: rbErr.code || null
+              });
+            }
+          }
+        }
+
+        // Clean up remaining temp files
+        for (const item of preparedFiles) {
+          if (item.tempPath) {
+            try {
+              fsOps.unlinkSync(item.tempPath);
+            } catch (cleanupErr) {
+              if (cleanupErr?.code !== 'ENOENT') {
+                console.warn(`[KruschStateManager] Failed to unlink temp file ${item.tempPath} after apply failure: ${cleanupErr.message}`);
+              }
+            }
+            item.tempPath = null;
+          }
+        }
+
+        if (rollbackErrors.length > 0) {
+          // Case 4B: Compound failure during rollback!
+          // Preserve APPLYING status in both krusch_staged_diffs and krusch_apply_journal so recovery heals torn disk state.
+          const rollbackSummary = rollbackErrors.map(e => `${e.filePath}:${e.error}`).join(', ');
+          const compoundMessage = `COMPOUND_ROLLBACK_FAILED: primary=${renameErr.message}; rollback=${rollbackSummary}`;
+          if (journalId) {
+            try {
+              await queryFn(
+                `UPDATE krusch_apply_journal SET error_message = $1 WHERE id = $2`,
+                [compoundMessage, journalId]
+              );
+            } catch (dbErr) {
+              console.error(`[KruschStateManager] Failed to update journal ${journalId} after compound rollback error: ${dbErr.message}`);
+            }
+          }
+          try {
+            await queryFn(
+              `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
+               VALUES ($1, NULL, 'apply_rollback_failed', $2, NOW())`,
+              [taskId, JSON.stringify({
+                primaryError: renameErr.message,
+                rollbackErrors,
+                targetIds,
+                journalId
+              })]
+            );
+          } catch (dbErr) {
+            console.error(`[KruschStateManager] Failed to record apply_rollback_failed event for task ${taskId}: ${dbErr.message}`);
+          }
+
+          const compoundErr = new Error(compoundMessage);
+          compoundErr.code = 'COMPOUND_ROLLBACK_FAILED';
+          compoundErr.rollbackErrors = rollbackErrors;
+          throw compoundErr;
+        }
+
+        // Case 4A: Clean single-fault rollback
+        await withTxFn(async (client) => {
+          if (journalId) {
+            await client.query(
+              `UPDATE krusch_apply_journal
+               SET state = 'ROLLED_BACK', completed_at = NOW(), error_message = $1
+               WHERE id = $2`,
+              [renameErr.message, journalId]
+            );
+          }
+          await client.query(
+            `UPDATE krusch_staged_diffs SET status = 'PENDING' WHERE id = ANY($1::int[]) AND task_id = $2`,
+            [targetIds, taskId]
+          );
+          await client.query(
+            `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
+             VALUES ($1, NULL, 'apply_failed', $2, NOW())`,
+            [taskId, JSON.stringify({
+              error: renameErr.message,
+              targetIds,
+              journalId
+            })]
+          );
+        });
+
+        throw new Error(`MULTI_FILE_APPLY_FAILED: ${renameErr.message}`);
+      }
+
+      // Step 5: Atomically mark all rows as APPLIED in PostgreSQL and complete journal
+      await withTxFn(async (client) => {
+        const lockApplyingRes = await client.query(
+          `SELECT id, status, sha256_hash
+           FROM krusch_staged_diffs
+           WHERE id = ANY($1::int[]) AND task_id = $2
+           ORDER BY id ASC
+           FOR UPDATE`,
+          [targetIds, taskId]
+        );
+        if (lockApplyingRes.rows.length !== targetIds.length) {
+          throw new Error(`CONCURRENCY_LEASE_CONFLICT: One or more staged diffs disappeared before APPLIED commit for task '${taskId}'.`);
+        }
+        for (const row of lockApplyingRes.rows) {
+          const expected = expectedById.get(row.id);
+          if (row.status !== 'APPLYING' || (expected && row.sha256_hash !== expected.stagedHash)) {
+            throw new Error(`CONCURRENCY_LEASE_CONFLICT: Diff ${row.id} changed state (${row.status}) or hash before APPLIED commit.`);
+          }
+        }
+
+        const markAppliedRes = await client.query(
+          `UPDATE krusch_staged_diffs SET status = 'APPLIED', applied_at = NOW() WHERE id = ANY($1::int[]) AND task_id = $2 AND status = 'APPLYING'`,
+          [targetIds, taskId]
+        );
+        if (typeof markAppliedRes.rowCount === 'number' && markAppliedRes.rowCount !== targetIds.length) {
+          throw new Error(`CONCURRENCY_LEASE_CONFLICT: Expected to mark ${targetIds.length} APPLYING diffs as APPLIED, updated ${markAppliedRes.rowCount}.`);
+        }
+        if (journalId) {
+          await client.query(
+            `UPDATE krusch_apply_journal
+             SET state = 'APPLIED', completed_at = NOW(), error_message = NULL
+             WHERE id = $1`,
+            [journalId]
+          );
+        }
         for (const diff of targets) {
           await client.query(
             `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
-             VALUES ($1, NULL, 'apply_started', $2, NOW())`,
+             VALUES ($1, NULL, 'apply_completed', $2, NOW())`,
             [taskId, JSON.stringify({
               diffId: diff.id,
               filePath: diff.file_path,
@@ -1310,210 +2031,14 @@ export class KruschStateManager {
           );
         }
       });
-    } catch (journalErr) {
-      for (const prep of preparedFiles) {
-        try {
-          fsOps.unlinkSync(prep.tempPath);
-        } catch (unlinkErr) {
-          if (unlinkErr && unlinkErr.code !== 'ENOENT') {
-            console.warn(`[KruschStateManager] Failed to unlink temp file ${prep.tempPath} after journal error: ${unlinkErr.message}`);
-          }
-        }
-      }
-      throw journalErr;
-    }
 
-    // Test hook for deterministic mid-apply crash testing before any rename (strictly test-only)
-    const allowHooks = process.env.NODE_ENV === 'test' ||
-      process.env.KRUSCH_ENABLE_TEST_HOOKS === '1' ||
-      process.env.KRUSCH_ENABLE_TEST_HOOKS === 'true' ||
-      process.env.npm_lifecycle_event === 'test';
-    if (allowHooks && process.env.KRUSCH_TEST_HOOK_PAUSE_BEFORE_RENAME) {
-      if (process.send) {
-        process.send({ readyForKill: true });
-      }
-      if (process.env.KRUSCH_TEST_HOOK_MARKER_FILE) {
-        try {
-          fsOps.writeFileSync(process.env.KRUSCH_TEST_HOOK_MARKER_FILE, 'ready', 'utf-8');
-        } catch (hookErr) {
-          console.warn(`[KruschStateManager] Test hook marker write failed: ${hookErr.message}`);
-        }
-      }
-      // Pause and await SIGKILL from parent test runner
-      await new Promise(resolve => setTimeout(resolve, 30000));
-    }
-
-    // Step 4: Atomic POSIX Rename for all files with compound-fault-safe rollback on failure
-    const renamedSoFar = [];
-    try {
-      for (const item of preparedFiles) {
-        fsOps.renameSync(item.tempPath, item.fullPath);
-        item.tempPath = null;
-        renamedSoFar.push(item);
-        fsyncDirectory(path.dirname(item.fullPath), fsOps);
-        await queryFn(
-          `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
-           VALUES ($1, NULL, 'apply_fsync', $2, NOW())`,
-          [taskId, JSON.stringify({
-            diffId: item.diff.id,
-            filePath: item.diff.file_path,
-            journalId
-          })]
-        );
-
-        // Test hook for deterministic mid-apply crash testing
-        if (allowHooks && process.env.KRUSCH_TEST_HOOK_PAUSE_AFTER_FIRST_RENAME && renamedSoFar.length === 1) {
-          if (process.send) {
-            process.send({ readyForKill: true });
-          }
-          if (process.env.KRUSCH_TEST_HOOK_MARKER_FILE) {
-            try {
-              fsOps.writeFileSync(process.env.KRUSCH_TEST_HOOK_MARKER_FILE, 'ready', 'utf-8');
-            } catch (hookErr) {
-              console.warn(`[KruschStateManager] Test hook marker write failed: ${hookErr.message}`);
-            }
-          }
-          if (process.env.KRUSCH_TEST_HOOK_SIMULATE_SIGKILL_IN_PROCESS === '1') {
-            return { abortedMidBatch: true, signal: 'SIGKILL' };
-          }
-          // Pause and await SIGKILL from parent test runner
-          await new Promise(resolve => setTimeout(resolve, 30000));
-        }
-      }
-    } catch (renameErr) {
-      const rollbackErrors = [];
-      for (const item of renamedSoFar) {
-        try {
-          if (item.diskExisted) {
-            atomicWriteFile(item.fullPath, item.originalContent ?? '', fsOps);
-          } else {
-            const unlinked = unlinkIfExists(item.fullPath, fsOps);
-            if (unlinked) {
-              fsyncDirectory(path.dirname(item.fullPath), fsOps);
-            }
-          }
-        } catch (rbErr) {
-          if (rbErr?.code !== 'ENOENT') {
-            rollbackErrors.push({
-              filePath: item.diff.file_path,
-              error: rbErr.message,
-              code: rbErr.code || null
-            });
-          }
-        }
-      }
-
-      // Clean up remaining temp files
-      for (const item of preparedFiles) {
-        if (item.tempPath) {
-          try {
-            fsOps.unlinkSync(item.tempPath);
-          } catch (cleanupErr) {
-            if (cleanupErr?.code !== 'ENOENT') {
-              console.warn(`[KruschStateManager] Failed to unlink temp file ${item.tempPath} after apply failure: ${cleanupErr.message}`);
-            }
-          }
-          item.tempPath = null;
-        }
-      }
-
-      if (rollbackErrors.length > 0) {
-        // Case 4B: Compound failure during rollback!
-        // Preserve APPLYING status in both krusch_staged_diffs and krusch_apply_journal so recovery heals torn disk state.
-        const rollbackSummary = rollbackErrors.map(e => `${e.filePath}:${e.error}`).join(', ');
-        const compoundMessage = `COMPOUND_ROLLBACK_FAILED: primary=${renameErr.message}; rollback=${rollbackSummary}`;
-        if (journalId) {
-          try {
-            await queryFn(
-              `UPDATE krusch_apply_journal SET error_message = $1 WHERE id = $2`,
-              [compoundMessage, journalId]
-            );
-          } catch (dbErr) {
-            console.error(`[KruschStateManager] Failed to update journal ${journalId} after compound rollback error: ${dbErr.message}`);
-          }
-        }
-        try {
-          await queryFn(
-            `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
-             VALUES ($1, NULL, 'apply_rollback_failed', $2, NOW())`,
-            [taskId, JSON.stringify({
-              primaryError: renameErr.message,
-              rollbackErrors,
-              targetIds,
-              journalId
-            })]
-          );
-        } catch (dbErr) {
-          console.error(`[KruschStateManager] Failed to record apply_rollback_failed event for task ${taskId}: ${dbErr.message}`);
-        }
-
-        const compoundErr = new Error(compoundMessage);
-        compoundErr.code = 'COMPOUND_ROLLBACK_FAILED';
-        compoundErr.rollbackErrors = rollbackErrors;
-        throw compoundErr;
-      }
-
-      // Case 4A: Clean single-fault rollback
-      await withTxFn(async (client) => {
-        if (journalId) {
-          await client.query(
-            `UPDATE krusch_apply_journal
-             SET state = 'ROLLED_BACK', completed_at = NOW(), error_message = $1
-             WHERE id = $2`,
-            [renameErr.message, journalId]
-          );
-        }
-        await client.query(
-          `UPDATE krusch_staged_diffs SET status = 'PENDING' WHERE id = ANY($1::int[])`,
-          [targetIds]
-        );
-        await client.query(
-          `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
-           VALUES ($1, NULL, 'apply_failed', $2, NOW())`,
-          [taskId, JSON.stringify({
-            error: renameErr.message,
-            targetIds,
-            journalId
-          })]
-        );
-      });
-
-      throw new Error(`MULTI_FILE_APPLY_FAILED: ${renameErr.message}`);
-    }
-
-    // Step 5: Atomically mark all rows as APPLIED in PostgreSQL and complete journal
-    await withTxFn(async (client) => {
-      await client.query(
-        `UPDATE krusch_staged_diffs SET status = 'APPLIED', applied_at = NOW() WHERE id = ANY($1::int[])`,
-        [targetIds]
-      );
-      if (journalId) {
-        await client.query(
-          `UPDATE krusch_apply_journal
-           SET state = 'APPLIED', completed_at = NOW(), error_message = NULL
-           WHERE id = $1`,
-          [journalId]
-        );
-      }
-      for (const diff of targets) {
-        await client.query(
-          `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
-           VALUES ($1, NULL, 'apply_completed', $2, NOW())`,
-          [taskId, JSON.stringify({
-            diffId: diff.id,
-            filePath: diff.file_path,
-            journalId
-          })]
-        );
-      }
-    });
-
-    return {
-      status: 'APPLIED',
-      appliedCount: targets.length,
-      journalId,
-      diffs: targets.map(d => ({ id: d.id, filePath: d.file_path }))
-    };
+      return {
+        status: 'APPLIED',
+        appliedCount: targets.length,
+        journalId,
+        diffs: targets.map(d => ({ id: d.id, filePath: d.file_path }))
+      };
+    }, options);
   }
 
   /**
@@ -1804,12 +2329,13 @@ export class KruschStateManager {
         throw new Error(`Task '${taskId}' not found for verification run.`);
       }
 
-      // 2. Insert verification run under the row lock
+      // 2. Insert verification run under the row lock (persisting migration-011 columns)
       const insertSql = `
         INSERT INTO krusch_verification_runs (
-          task_id, command, exit_code, stdout, stderr, passed, failure_module, extracted_errors, created_at
+          task_id, command, exit_code, stdout, stderr, passed, failure_module, extracted_errors,
+          sandbox_type, sandbox_config, env_snapshot, file_manifest, replay_token, created_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
         RETURNING *;
       `;
       const runRes = await client.query(insertSql, [
@@ -1820,7 +2346,12 @@ export class KruschStateManager {
         sanitizePgString(verifData.stderr) ?? '',
         verifData.passed,
         sanitizePgString(verifData.failureModule) || null,
-        sanitizePgJsonb(verifData.extractedErrors || [])
+        sanitizePgJsonb(verifData.extractedErrors || []),
+        verifData.sandboxType || 'process',
+        sanitizePgJsonb(verifData.sandboxConfig || {}),
+        sanitizePgJsonb(verifData.envSnapshot || {}),
+        sanitizePgJsonb(verifData.fileManifest || []),
+        verifData.replayToken || null
       ]);
 
       let transitionResult = null;
@@ -1933,17 +2464,58 @@ export class KruschStateManager {
    * Operator Action: Abort a task explicitly, release all held leases, and record event.
    */
   static async abortTask(taskId, reason = 'Aborted by operator') {
-    const task = await KruschStateManager.getTask(taskId);
-    if (!task) throw new Error(`Task '${taskId}' not found.`);
-
-    if (task.phase === 'COMMITTED') {
+    const initialRes = await query('SELECT id, phase, project_path FROM krusch_tasks WHERE id = $1', [taskId]);
+    const initialTask = initialRes.rows[0];
+    if (!initialTask) throw new Error(`Task '${taskId}' not found.`);
+    if (initialTask.phase === 'COMMITTED') {
       throw new Error(`Cannot abort task '${taskId}': task is already COMMITTED.`);
     }
 
+    // Reconcile any active APPLYING diffs or journal entries before aborting so partial renames are never stranded
+    const activeApplyingDiffs = await query(
+      `SELECT id FROM krusch_staged_diffs WHERE task_id = $1 AND status = 'APPLYING' LIMIT 1`,
+      [taskId]
+    );
+    const activeApplyingJournal = await query(
+      `SELECT id FROM krusch_apply_journal WHERE task_id = $1 AND state = 'APPLYING' LIMIT 1`,
+      [taskId]
+    );
+    if (activeApplyingDiffs.rows.length > 0 || activeApplyingJournal.rows.length > 0) {
+      await KruschStateManager.recoverInFlightApplies(initialTask.project_path, {
+        taskId,
+        strict: true
+      });
+    }
+
     await withTransaction(async (client) => {
-      // Release leases on any pending or active diffs
+      const lockedRes = await client.query('SELECT * FROM krusch_tasks WHERE id = $1 FOR UPDATE', [taskId]);
+      if (lockedRes.rows.length === 0) {
+        throw new Error(`Task '${taskId}' not found.`);
+      }
+      const task = lockedRes.rows[0];
+      if (task.phase === 'COMMITTED') {
+        throw new Error(`Cannot abort task '${taskId}': task is already COMMITTED.`);
+      }
+
+      const stillApplyingDiffs = await client.query(
+        `SELECT id FROM krusch_staged_diffs WHERE task_id = $1 AND status = 'APPLYING' LIMIT 1`,
+        [taskId]
+      );
+      const stillApplyingJournal = await client.query(
+        `SELECT id FROM krusch_apply_journal WHERE task_id = $1 AND state = 'APPLYING' LIMIT 1`,
+        [taskId]
+      );
+      if (stillApplyingDiffs.rows.length > 0 || stillApplyingJournal.rows.length > 0) {
+        const err = new Error(
+          `CANNOT_ABORT_IN_FLIGHT_APPLY: task '${taskId}' still has active APPLYING diffs or journal rows. Recovery must complete before aborting.`
+        );
+        err.code = 'CANNOT_ABORT_IN_FLIGHT_APPLY';
+        throw err;
+      }
+
+      // Release leases on pending diffs
       await client.query(
-        `UPDATE krusch_staged_diffs SET status = 'REJECTED' WHERE task_id = $1 AND status IN ('PENDING', 'APPLYING')`,
+        `UPDATE krusch_staged_diffs SET status = 'REJECTED' WHERE task_id = $1 AND status = 'PENDING'`,
         [taskId]
       );
 
@@ -1964,7 +2536,7 @@ export class KruschStateManager {
   }
 
   /**
-   * Operator Action: Retry a failed or aborted task from a designated phase (VERIFY or IMPLEMENT).
+   * Operator Action: Retry a non-terminal task from a designated phase (PLAN, IMPLEMENT, or VERIFY).
    */
   static async retryTask(taskId, fromPhase = 'VERIFY', reason = 'Retried by operator') {
     const validPhases = ['PLAN', 'IMPLEMENT', 'VERIFY'];
@@ -1972,15 +2544,41 @@ export class KruschStateManager {
       throw new Error(`Invalid retry phase '${fromPhase}'. Allowed phases: ${validPhases.join(', ')}`);
     }
 
-    const task = await KruschStateManager.getTask(taskId);
-    if (!task) throw new Error(`Task '${taskId}' not found.`);
-
-    if (task.phase === 'COMMITTED') {
-      throw new Error(`Cannot retry task '${taskId}': task is already COMMITTED to physical disk.`);
-    }
-
     await withTransaction(async (client) => {
-      // Reset phase revisits and re-open diffs if retrying
+      const lockedRes = await client.query('SELECT * FROM krusch_tasks WHERE id = $1 FOR UPDATE', [taskId]);
+      if (lockedRes.rows.length === 0) {
+        throw new Error(`Task '${taskId}' not found.`);
+      }
+      const task = lockedRes.rows[0];
+
+      if (task.phase === 'COMMITTED') {
+        const err = new Error(`TERMINAL_STATE_IMMUTABLE: Cannot retry task '${taskId}': task is already COMMITTED to physical disk.`);
+        err.code = 'TERMINAL_STATE_IMMUTABLE';
+        throw err;
+      }
+      if (task.phase === 'ABORTED') {
+        const err = new Error(
+          `TERMINAL_STATE_IMMUTABLE: Cannot retry terminal ABORTED task '${taskId}'. Create a new linked task instead.`
+        );
+        err.code = 'TERMINAL_STATE_IMMUTABLE';
+        throw err;
+      }
+
+      if (task.phase !== fromPhase) {
+        const edgeRes = await client.query(
+          `SELECT 1 FROM krusch_phase_edges WHERE from_phase = $1 AND to_phase = $2`,
+          [task.phase, fromPhase]
+        );
+        if (edgeRes.rows.length === 0) {
+          const err = new Error(
+            `Invalid retry transition: cannot move task '${taskId}' from '${task.phase}' to '${fromPhase}' (no outgoing phase edge).`
+          );
+          err.code = 'INVALID_RETRY_TRANSITION';
+          throw err;
+        }
+      }
+
+      // Reset phase revisits and transition under the row lock
       await client.query(
         `UPDATE krusch_tasks
          SET phase = $1, phase_revisits = 0, metadata = metadata || $2::jsonb, updated_at = NOW()
@@ -1999,18 +2597,34 @@ export class KruschStateManager {
   }
 
   /**
-   * Operator Action: Explicitly reject one or all staged diffs for a task.
+   * Operator Action: Explicitly reject one or all PENDING staged diffs for a task.
    */
   static async rejectStagedDiff(taskId, diffId = null, reason = 'Rejected by operator') {
-    const task = await KruschStateManager.getTask(taskId);
-    if (!task) throw new Error(`Task '${taskId}' not found.`);
-
     await withTransaction(async (client) => {
+      const lockedRes = await client.query('SELECT id, phase FROM krusch_tasks WHERE id = $1 FOR UPDATE', [taskId]);
+      if (lockedRes.rows.length === 0) {
+        throw new Error(`Task '${taskId}' not found.`);
+      }
+
       if (diffId) {
-        await client.query(
-          `UPDATE krusch_staged_diffs SET status = 'REJECTED' WHERE id = $1 AND task_id = $2`,
+        const updRes = await client.query(
+          `UPDATE krusch_staged_diffs SET status = 'REJECTED' WHERE id = $1 AND task_id = $2 AND status = 'PENDING' RETURNING id`,
           [diffId, taskId]
         );
+        if (updRes.rows.length === 0) {
+          const existingRes = await client.query(
+            `SELECT id, status FROM krusch_staged_diffs WHERE id = $1 AND task_id = $2`,
+            [diffId, taskId]
+          );
+          if (existingRes.rows.length === 0) {
+            throw new Error(`Staged diff '${diffId}' not found for task '${taskId}'.`);
+          }
+          const err = new Error(
+            `Cannot reject diff ${diffId} for task '${taskId}': status is '${existingRes.rows[0].status}' (only PENDING diffs can be rejected).`
+          );
+          err.code = 'INVALID_DIFF_STATUS_FOR_REJECT';
+          throw err;
+        }
       } else {
         await client.query(
           `UPDATE krusch_staged_diffs SET status = 'REJECTED' WHERE task_id = $1 AND status = 'PENDING'`,

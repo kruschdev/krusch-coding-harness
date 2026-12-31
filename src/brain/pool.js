@@ -15,6 +15,7 @@ const connectionString = (process.env.DATABASE_URL || '').trim() || DEFAULT_DATA
 const rawEphemeral = (process.env.KRUSCH_EPHEMERAL || '').trim().toLowerCase();
 let ephemeralMode = rawEphemeral === '1' || rawEphemeral === 'true';
 let pgliteInstance = null;
+let pgliteInitPromise = null;
 let activePool = null;
 
 export function isEphemeralMode() {
@@ -32,30 +33,44 @@ export function disableEphemeralMode() {
 }
 
 export async function getPglite() {
-  if (!pgliteInstance) {
-    pgliteInstance = new PGlite();
-    // Automatically apply migrations to ephemeral database
-    const migrationsDir = path.resolve(__dirname, '../../db/migrations');
-    if (fs.existsSync(migrationsDir)) {
-      await pgliteInstance.exec(`
-        CREATE TABLE IF NOT EXISTS krusch_schema_migrations (
-          version VARCHAR(128) PRIMARY KEY,
-          applied_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-        );
-      `);
-      const files = fs.readdirSync(migrationsDir).filter(f => f.endsWith('.sql')).sort();
-      for (const f of files) {
-        const sql = fs.readFileSync(path.join(migrationsDir, f), 'utf-8');
-        await pgliteInstance.exec(sql);
-        const version = path.basename(f, '.sql');
-        await pgliteInstance.query(
-          'INSERT INTO krusch_schema_migrations (version, applied_at) VALUES ($1, NOW()) ON CONFLICT DO NOTHING',
-          [version]
-        );
-      }
-    }
+  if (pgliteInstance) {
+    return pgliteInstance;
   }
-  return pgliteInstance;
+  if (!pgliteInitPromise) {
+    pgliteInitPromise = (async () => {
+      const db = new PGlite();
+      try {
+        // Automatically apply migrations to ephemeral database
+        const migrationsDir = path.resolve(__dirname, '../../db/migrations');
+        if (fs.existsSync(migrationsDir)) {
+          await db.exec(`
+            CREATE TABLE IF NOT EXISTS krusch_schema_migrations (
+              version VARCHAR(128) PRIMARY KEY,
+              applied_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
+          `);
+          const files = fs.readdirSync(migrationsDir).filter(f => f.endsWith('.sql')).sort();
+          for (const f of files) {
+            const sql = fs.readFileSync(path.join(migrationsDir, f), 'utf-8');
+            await db.exec(sql);
+            const version = path.basename(f, '.sql');
+            await db.query(
+              'INSERT INTO krusch_schema_migrations (version, applied_at) VALUES ($1, NOW()) ON CONFLICT DO NOTHING',
+              [version]
+            );
+          }
+        }
+        pgliteInstance = db;
+        return db;
+      } catch (err) {
+        try { await db.close(); } catch (_) {}
+        pgliteInstance = null;
+        pgliteInitPromise = null;
+        throw err;
+      }
+    })();
+  }
+  return pgliteInitPromise;
 }
 
 const pgBrickUrl = new URL('../../../../lib/pg.js', import.meta.url);
@@ -140,6 +155,16 @@ export const pool = {
     return getPool().connect();
   },
   end: async () => {
+    const pendingInit = pgliteInitPromise;
+    pgliteInitPromise = null;
+    if (pendingInit) {
+      try {
+        const db = await pendingInit;
+        if (db && db !== pgliteInstance) {
+          try { await db.close(); } catch (_) {}
+        }
+      } catch (_) {}
+    }
     if (pgliteInstance) {
       try { await pgliteInstance.close(); } catch (_) {}
       pgliteInstance = null;

@@ -61,9 +61,13 @@ function createMigrationPool(connStr) {
   return fallbackPool;
 }
 
+const MIGRATION_LOCK_KEY_1 = 0x4b525553; // 'KRUS'
+const MIGRATION_LOCK_KEY_2 = 0x4d494752; // 'MIGR'
+
 export async function migrate() {
   const pool = createMigrationPool(connectionString);
   let client;
+  let lockAcquired = false;
   try {
     client = await pool.connect();
   } catch (err) {
@@ -83,6 +87,10 @@ export async function migrate() {
   }
 
   try {
+    // 0. Serialize concurrent migration runners via session-scoped advisory lock
+    await client.query('SELECT pg_advisory_lock($1, $2)', [MIGRATION_LOCK_KEY_1, MIGRATION_LOCK_KEY_2]);
+    lockAcquired = true;
+
     // 1. Ensure migrations tracking table exists
     await client.query(`
       CREATE TABLE IF NOT EXISTS krusch_schema_migrations (
@@ -91,7 +99,7 @@ export async function migrate() {
       );
     `);
 
-    // 2. Fetch already applied versions
+    // 2. Fetch already applied versions while holding the advisory lock
     const appliedRes = await client.query('SELECT version FROM krusch_schema_migrations');
     const appliedSet = new Set(appliedRes.rows.map(r => r.version));
 
@@ -118,6 +126,7 @@ export async function migrate() {
             [version]
           );
           await client.query('COMMIT');
+          appliedSet.add(version);
           console.log(`✓ Applied migration ${file}`);
           appliedCount++;
         } catch (err) {
@@ -134,6 +143,13 @@ export async function migrate() {
       console.log(`✓ Applied ${appliedCount} migration(s) successfully.`);
     }
   } finally {
+    if (lockAcquired) {
+      try {
+        await client.query('SELECT pg_advisory_unlock($1, $2)', [MIGRATION_LOCK_KEY_1, MIGRATION_LOCK_KEY_2]);
+      } catch (unlockErr) {
+        console.warn('[krusch:migrate] Warning releasing migration advisory lock:', unlockErr.message);
+      }
+    }
     client.release();
     await pool.end();
   }

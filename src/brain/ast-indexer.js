@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
-import { query } from './pool.js';
+import { query, withTransaction } from './pool.js';
+import { canonicalizePaths } from './state-manager.js';
 
 /**
  * Krusch AST and Structural Symbol Indexer
@@ -12,43 +13,58 @@ export class KruschSymbolIndexer {
    * Index symbols across a project or specific file set into krusch_code_symbols.
    */
   static async indexProject(projectPath, options = {}) {
+    const resolvedRoot = path.resolve(projectPath || process.cwd());
     const maxFiles = options.maxFiles || 150;
-    const targetFiles = options.files || KruschSymbolIndexer.discoverSourceFiles(projectPath, maxFiles);
+    const targetFiles = options.files || KruschSymbolIndexer.discoverSourceFiles(resolvedRoot, maxFiles);
 
     let indexedCount = 0;
     let failedCount = 0;
     for (const filePath of targetFiles) {
-      const fullPath = path.isAbsolute(filePath) ? filePath : path.join(projectPath, filePath);
-      const relPath = path.relative(projectPath, fullPath).replace(/\\/g, '/');
+      const fullPath = path.isAbsolute(filePath)
+        ? path.resolve(filePath)
+        : path.resolve(resolvedRoot, filePath);
+      const relPath = path.relative(resolvedRoot, fullPath).replace(/\\/g, '/');
 
-      const symbols = KruschSymbolIndexer.extractSymbolsFromFile(fullPath, relPath, projectPath);
-      for (const sym of symbols) {
-        try {
-          await query(
-            `INSERT INTO krusch_code_symbols (project_path, file_path, symbol_name, symbol_type, start_line, end_line, signature)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
-             ON CONFLICT (project_path, file_path, symbol_name, start_line)
-             DO UPDATE SET
-               symbol_type = EXCLUDED.symbol_type,
-               end_line = EXCLUDED.end_line,
-               signature = EXCLUDED.signature,
-               created_at = CURRENT_TIMESTAMP`,
-            [
-              sym.project_path,
-              sym.file_path,
-              sym.symbol_name,
-              sym.symbol_type,
-              sym.start_line,
-              sym.end_line,
-              sym.signature
-            ]
+      const extraction = KruschSymbolIndexer._extractSymbolsWithStatus(fullPath, relPath, resolvedRoot);
+      if (!extraction.ok) {
+        failedCount++;
+        continue;
+      }
+
+      const symbols = extraction.symbols;
+      try {
+        await withTransaction(async (client) => {
+          await client.query(
+            `DELETE FROM krusch_code_symbols WHERE project_path = $1 AND file_path = $2`,
+            [resolvedRoot, relPath]
           );
-          indexedCount++;
-        } catch (err) {
-          failedCount++;
-          if (process.env.KRUSCH_DEBUG) {
-            console.warn(`[KruschSymbolIndexer] Failed indexing symbol ${sym.symbol_name}:`, err.message);
+          for (const sym of symbols) {
+            await client.query(
+              `INSERT INTO krusch_code_symbols (project_path, file_path, symbol_name, symbol_type, start_line, end_line, signature)
+               VALUES ($1, $2, $3, $4, $5, $6, $7)
+               ON CONFLICT (project_path, file_path, symbol_name, start_line)
+               DO UPDATE SET
+                 symbol_type = EXCLUDED.symbol_type,
+                 end_line = EXCLUDED.end_line,
+                 signature = EXCLUDED.signature,
+                 created_at = CURRENT_TIMESTAMP`,
+              [
+                sym.project_path,
+                sym.file_path,
+                sym.symbol_name,
+                sym.symbol_type,
+                sym.start_line,
+                sym.end_line,
+                sym.signature
+              ]
+            );
           }
+        });
+        indexedCount += symbols.length;
+      } catch (err) {
+        failedCount++;
+        if (process.env.KRUSCH_DEBUG) {
+          console.warn(`[KruschSymbolIndexer] Failed indexing symbols for ${relPath}:`, err.message);
         }
       }
     }
@@ -62,14 +78,54 @@ export class KruschSymbolIndexer {
   static async snapshotTaskSymbols(taskId, projectPath, filePaths = []) {
     if (!filePaths || filePaths.length === 0) return 0;
 
-    let snapshotCount = 0;
-    for (const relPath of filePaths) {
-      const fullPath = path.resolve(projectPath, relPath);
-      const symbols = KruschSymbolIndexer.extractSymbolsFromFile(fullPath, relPath, projectPath);
+    let authoritativeRoot = projectPath || process.cwd();
+    try {
+      const taskRes = await query(
+        'SELECT project_path FROM krusch_tasks WHERE id = $1',
+        [taskId],
+        { silent: true }
+      );
+      if (taskRes?.rows?.[0]?.project_path) {
+        authoritativeRoot = taskRes.rows[0].project_path;
+      }
+    } catch (err) {
+      if (process.env.KRUSCH_DEBUG) {
+        console.warn(`[KruschSymbolIndexer] Could not resolve task project_path for ${taskId}:`, err.message);
+      }
+    }
 
-      for (const sym of symbols) {
-        try {
-          await query(
+    const validatedEntries = [];
+    const seenRelPaths = new Set();
+    for (const rawPath of filePaths) {
+      const canonical = canonicalizePaths(authoritativeRoot, rawPath);
+      const relPath = canonical.filePath;
+      if (seenRelPaths.has(relPath)) continue;
+      seenRelPaths.add(relPath);
+      const fullPath = path.resolve(canonical.projectPath, relPath);
+      validatedEntries.push({
+        projectPath: canonical.projectPath,
+        relPath,
+        fullPath
+      });
+    }
+
+    let snapshotCount = 0;
+    await withTransaction(async (client) => {
+      for (const entry of validatedEntries) {
+        const extraction = KruschSymbolIndexer._extractSymbolsWithStatus(
+          entry.fullPath,
+          entry.relPath,
+          entry.projectPath
+        );
+        if (!extraction.ok) {
+          continue;
+        }
+        await client.query(
+          `DELETE FROM krusch_task_symbols WHERE task_id = $1 AND file_path = $2`,
+          [taskId, entry.relPath]
+        );
+        for (const sym of extraction.symbols) {
+          await client.query(
             `INSERT INTO krusch_task_symbols (task_id, file_path, symbol_name, symbol_type, start_line, end_line, signature)
              VALUES ($1, $2, $3, $4, $5, $6, $7)`,
             [
@@ -83,13 +139,9 @@ export class KruschSymbolIndexer {
             ]
           );
           snapshotCount++;
-        } catch (err) {
-          if (process.env.KRUSCH_DEBUG) {
-            console.warn(`[KruschSymbolIndexer] Failed snapshotting symbol ${sym.symbol_name}:`, err.message);
-          }
         }
       }
-    }
+    });
 
     return snapshotCount;
   }
@@ -98,6 +150,7 @@ export class KruschSymbolIndexer {
    * Discover source code files across project hierarchy.
    */
   static discoverSourceFiles(dir, maxFiles = 150) {
+    const resolvedDir = path.resolve(dir || process.cwd());
     const files = [];
 
     function walk(currentDir) {
@@ -133,14 +186,15 @@ export class KruschSymbolIndexer {
       }
     }
 
-    walk(dir);
+    walk(resolvedDir);
     return files;
   }
 
   /**
-   * Extract code symbols with precise signatures and line spans.
+   * Extract code symbols and return read status so callers can distinguish empty files from read failures.
+   * @private
    */
-  static extractSymbolsFromFile(filePath, relativePath, projectPath) {
+  static _extractSymbolsWithStatus(filePath, relativePath, projectPath) {
     const symbols = [];
     let content = '';
     try {
@@ -149,7 +203,7 @@ export class KruschSymbolIndexer {
       if (process.env.KRUSCH_DEBUG) {
         console.warn(`[KruschSymbolIndexer] Cannot read file ${filePath}:`, err.message);
       }
-      return symbols;
+      return { ok: false, error: err, symbols: [] };
     }
 
     const ext = path.extname(filePath).toLowerCase();
@@ -165,7 +219,14 @@ export class KruschSymbolIndexer {
       KruschSymbolIndexer._extractRustSymbols(lines, relativePath, projectPath, symbols);
     }
 
-    return symbols;
+    return { ok: true, error: null, symbols };
+  }
+
+  /**
+   * Extract code symbols with precise signatures and line spans.
+   */
+  static extractSymbolsFromFile(filePath, relativePath, projectPath) {
+    return KruschSymbolIndexer._extractSymbolsWithStatus(filePath, relativePath, projectPath).symbols;
   }
 
   /**
@@ -254,8 +315,8 @@ export class KruschSymbolIndexer {
         continue;
       }
 
-      // 6. Exported const/let arrow or function assignments
-      const exportVarMatch = line.match(/^(?:export\s+)?(?:const|let|var)\s+([a-zA-Z0-9_$]+)\s*(?::\s*[^=]+)?\s*=\s*(\([^)]*\)\s*=>|async\s*\([^)]*\)\s*=>)?/);
+      // 6. Exported or top-level const/let/var arrow or function assignments (skip indented local variables)
+      const exportVarMatch = lines[i].match(/^(?:export\s+(?:default\s+)?)?(?:const|let|var)\s+([a-zA-Z0-9_$]+)\s*(?::\s*[^=]+)?\s*=\s*(\([^)]*\)\s*=>|async\s*\([^)]*\)\s*=>)?/);
       if (exportVarMatch) {
         const isArrow = Boolean(exportVarMatch[2]);
         symbols.push({
@@ -439,11 +500,9 @@ export class KruschSymbolIndexer {
         )
       : allSymbols.slice(0, 25);
 
-    const exactMatch =
-      allSymbols.find((s) => s.symbol_name === q) ||
-      matchingSymbols[0] ||
-      allSymbols[0] ||
-      null;
+    const exactMatch = q
+      ? (allSymbols.find((s) => s.symbol_name === q) || matchingSymbols[0] || null)
+      : (allSymbols[0] || null);
 
     const inboundCallers = [];
     const outboundCallees = [];
@@ -498,7 +557,9 @@ export class KruschSymbolIndexer {
           ? sameFileSyms[symIdx + 1].start_line - 1
           : Math.min(targetLines.length, exactMatch.start_line + 80);
 
-      const bodySlice = targetLines.slice(exactMatch.start_line, nextSymLine).join('\n');
+      const sliceStart = Math.max(0, exactMatch.start_line - 1);
+      const sliceEnd = Math.max(sliceStart + 1, nextSymLine);
+      const bodySlice = targetLines.slice(sliceStart, sliceEnd).join('\n');
       const seenCallees = new Set();
       for (const candidate of allSymbols) {
         if (candidate.symbol_name === exactMatch.symbol_name || candidate.symbol_name.length < 3) continue;
