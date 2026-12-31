@@ -818,24 +818,49 @@ test('R04-L1 #6: AST indexer preserves module-level exports after JSX closing ta
     assert.ok(divSyms.includes('next'));
     assert.ok(divSyms.includes('afterPostfixDiv'), 'Postfix ++/-- followed by / must be division, not regex');
 
-    // R05-L1 #3: regex literals starting with `>` must remain regexes while JSX self-closing tags still parse
-    const regexGtFile = path.join(tmp, 'regex-gt.jsx');
+    // R05/R06-L1: regex literals starting with `>` (including after block `}`) and JSX tags (including boolean keyword props, text children, TSX generics)
+    const regexGtFile = path.join(tmp, 'regex-gt.tsx');
     fs.writeFileSync(regexGtFile, [
       'function hasGt(s) { return />/g.test(s); }',
       'function gtBacktick(s) { return />`/.test(s); }',
       'function gtBlockStart(s) { return />\\/\\*/.test(s); }',
       'function BoxWrap(x) { return <Box a={x} />; }',
       'function SelfClose() { return <><br /><span>OK</span></>; }',
+      'function Track() { return <track src="en.vtt" default />; }',
+      'function View() { return <Transition in />; }',
+      'function Wrap() { return <div>Hello <Fade in /> world</div>; }',
+      'function GenericBox(x) { return <List<Item> a={x > 0 ? <Inner in /> : null} default />; }',
+      'function log(s) { if (!s) { return; } />/g.test(s); }',
+      'function blockBacktick(s) {',
+      '  if (s) { bar(); }',
+      '  />`/.test(s);',
+      '}',
+      'function blockCommentRegex(s) {',
+      '  if (s) { bar(); }',
+      '  />\\/\\*/.test(s);',
+      '}',
+      'const genericFn = <T,>(s: T) => (a<b ? />/g : null);',
       'export const afterRegexGt = 777;',
       ''
     ].join('\n'), 'utf8');
-    const regexGtSyms = KruschSymbolIndexer.extractSymbolsFromFile(regexGtFile, 'regex-gt.jsx', tmp).map((s) => s.symbol_name);
-    assert.ok(regexGtSyms.includes('hasGt'));
-    assert.ok(regexGtSyms.includes('gtBacktick'));
-    assert.ok(regexGtSyms.includes('gtBlockStart'));
-    assert.ok(regexGtSyms.includes('BoxWrap'));
-    assert.ok(regexGtSyms.includes('SelfClose'));
-    assert.ok(regexGtSyms.includes('afterRegexGt'), 'Regex literals beginning with > and JSX tags must preserve subsequent exports');
+    const regexGtSyms = KruschSymbolIndexer.extractSymbolsFromFile(regexGtFile, 'regex-gt.tsx', tmp).map((s) => s.symbol_name);
+    for (const expected of [
+      'hasGt',
+      'gtBacktick',
+      'gtBlockStart',
+      'BoxWrap',
+      'SelfClose',
+      'Track',
+      'View',
+      'Wrap',
+      'GenericBox',
+      'log',
+      'blockBacktick',
+      'blockCommentRegex',
+      'afterRegexGt'
+    ]) {
+      assert.ok(regexGtSyms.includes(expected), `Expected symbol ${expected} to be indexed`);
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
