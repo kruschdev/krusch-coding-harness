@@ -750,3 +750,39 @@ test('R07-L3 #1 [P1]: policy-floor decodes ANSI-C and intra-word backslashes quo
     assert.equal(res.forbidden, false, `Expected ALLOWED for benign command: ${cmd}`);
   }
 });
+
+test('R08-L3 #1 [P1]: Step 4 preserves deferred ANSI-C tokens inside double-quoted bash -c / sh -c / env -S wrappers', () => {
+  const floor = createKruschPolicyFloor();
+
+  const forbidden = [
+    'bash -c "$\'rm\' -rf /"',
+    'sh -c "$\'rm\' -rf /"',
+    'bash -c "r$\'\'m -rf /"',
+    'bash -c "sudo -D $\'\' rm -rf /"',
+    'bash -c "rm $\'-rf\' /"',
+    'bash -c "rm -rf $\'/\' "',
+    'bash -c "rm -rf $\'/\'"',
+    'bash -c "find $\'/\' -delete"',
+    'env -S "$\'rm\' -rf /"',
+    'env -S "r$\'\'m -rf /"',
+    'env -S "rm $\'-rf\' /"',
+    'env -S "rm -rf $\'/\'"',
+    'bash -c "$\'mkfs.ext4\' /dev/sda1"',
+    'bash -c "$\'dropdb\' production"',
+    'bash -c "tee $\'.git/hooks/pre-commit\'"',
+    'bash -c "echo x > $\'/etc/passwd\'"',
+  ];
+  for (const cmd of forbidden) {
+    const res = floor.evaluate('run_command', { command: cmd });
+    assert.equal(res.forbidden, true, `Expected FORBIDDEN for: ${cmd}`);
+  }
+
+  const allowed = [
+    'bash -c "echo $\'ok\'"',
+    'env -S "$\'echo\' demo" rm -r /',
+  ];
+  for (const cmd of allowed) {
+    const res = floor.evaluate('run_command', { command: cmd });
+    assert.equal(res.forbidden, false, `Expected ALLOWED for benign command: ${cmd}`);
+  }
+});

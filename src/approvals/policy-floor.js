@@ -271,8 +271,8 @@ export function deobfuscateCommand(command, depth = 0) {
   do {
     prev = out;
     out = out.replace(/(?<=^|[\s;|&()])(?:""|'')+(?=$|[\s;|&()])/g, emptyTokenSentinel);
-    out = out.replace(/(?<!\\)''|(?<!\\)""/g, '');
-    out = out.replace(/(?<!\\)'([^'\s]+)'/g, (full, body) =>
+    out = out.replace(/(?<![\\$])''|(?<!\\)""/g, '');
+    out = out.replace(/(?<![\\$])'([^'\s]+)'/g, (full, body) =>
       /[\s"'\\]/.test(body) ? full : body
     );
     out = out.replace(/(?<!\\)"((?:\\.|[^"\s\\])+)"/g, (full, body) => {
