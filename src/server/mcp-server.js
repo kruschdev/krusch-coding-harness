@@ -287,6 +287,13 @@ function createHarnessToolDispatcher(server) {
             phase: 'INIT'
           });
 
+          // Check if server began shutting down while createTask was in-flight
+          if (typeof reservation.isCancelled === 'function' && reservation.isCancelled()) {
+            await KruschStateManager.abortTask(taskId, 'MCP server shutdown before task launch').catch(() => {});
+            reservation.release();
+            throw new McpError(ErrorCode.InternalError, 'Cannot launch task: MCP server is shutting down');
+          }
+
           // Launch execution asynchronously in background (non-blocking for stdio transport)
           const harness = new KruschStateMachine({
             autoApprove,
@@ -309,9 +316,9 @@ function createHarnessToolDispatcher(server) {
           throw launchErr;
         }
 
-        reservation.attach(taskPromise, () => {
-          KruschStateManager.abortTask(taskId, 'MCP server shutdown timeout').catch(() => {});
-        });
+        reservation.attach(taskPromise, () =>
+          KruschStateManager.abortTask(taskId, 'MCP server shutdown timeout').catch(() => {})
+        );
 
         return {
           content: [{
@@ -535,6 +542,7 @@ export function createMcpServer(options = {}) {
 
     return {
       taskId: taskKey,
+      isCancelled: () => settled || isClosing,
       release: () => {
         if (settled) return;
         settled = true;
@@ -556,7 +564,12 @@ export function createMcpServer(options = {}) {
           }
           resolvePlaceholder();
           if (typeof onAbort === 'function') {
-            try { onAbort(); } catch (_) {}
+            try {
+              const maybePromise = onAbort();
+              if (maybePromise && typeof maybePromise.then === 'function') {
+                Promise.resolve(maybePromise).catch(() => {});
+              }
+            } catch (_) {}
           }
           throw new McpError(ErrorCode.InternalError, 'Cannot register task: MCP server is shutting down');
         }
@@ -600,8 +613,28 @@ export function createMcpServer(options = {}) {
           console.warn(
             `MCP shutdown timed out after ${Math.round(shutdownTimeoutMs / 1000)} s – forcing termination of remaining tasks`
           );
+          const abortPromises = [];
           for (const abortFn of taskAborts.values()) {
-            try { abortFn(); } catch (_) {}
+            try {
+              const maybePromise = abortFn();
+              if (maybePromise && typeof maybePromise.then === 'function') {
+                abortPromises.push(Promise.resolve(maybePromise).catch(() => {}));
+              }
+            } catch (_) {}
+          }
+          if (abortPromises.length > 0) {
+            const abortTimeoutMs = Math.min(2000, Math.max(25, shutdownTimeoutMs));
+            let abortTimer = null;
+            try {
+              await Promise.race([
+                Promise.allSettled(abortPromises),
+                new Promise((resolve) => {
+                  abortTimer = setTimeout(resolve, abortTimeoutMs);
+                })
+              ]);
+            } finally {
+              if (abortTimer) clearTimeout(abortTimer);
+            }
           }
           activeTasks.clear();
           taskAborts.clear();

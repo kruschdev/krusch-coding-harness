@@ -328,30 +328,64 @@ function parseSlackDecisionPayload(payload, rawBody) {
 /**
  * Asynchronous Human-in-the-Loop Slack approval gate with crash-safe atomic JSON state persistence.
  */
+/** Default 5-minute exclusive resume claim lease TTL in milliseconds. */
+const DEFAULT_RESUME_LEASE_TTL_MS = 5 * 60 * 1000;
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
 export class AsyncHitlSlackGate {
   /**
    * @param {object} [options={}] - Gate configuration
    * @param {string|null} [options.stateFilePath=null] - Optional JSON file path for crash-safe persistence
    * @param {string} [options.signingSecret] - Slack HMAC signing secret
    * @param {number} [options.defaultTtlMs=DEFAULT_HITL_TTL_MS] - Default TTL in milliseconds (72h)
+   * @param {number} [options.resumeLeaseTtlMs=DEFAULT_RESUME_LEASE_TTL_MS] - Exclusive resume claim lease TTL in ms
    */
   constructor({
     stateFilePath = null,
     signingSecret = process.env.SLACK_SIGNING_SECRET || '',
-    defaultTtlMs = DEFAULT_HITL_TTL_MS
+    defaultTtlMs = DEFAULT_HITL_TTL_MS,
+    resumeLeaseTtlMs = DEFAULT_RESUME_LEASE_TTL_MS
   } = {}) {
     if (!Number.isFinite(defaultTtlMs) || defaultTtlMs <= 0) {
       throw new RangeError('defaultTtlMs must be a positive finite number.');
     }
+    if (!Number.isFinite(resumeLeaseTtlMs) || resumeLeaseTtlMs <= 0) {
+      throw new RangeError('resumeLeaseTtlMs must be a positive finite number.');
+    }
     this.stateFilePath = stateFilePath ? path.resolve(stateFilePath) : null;
     this.signingSecret = typeof signingSecret === 'string' ? signingSecret : '';
     this.defaultTtlMs = defaultTtlMs;
+    this.resumeLeaseTtlMs = resumeLeaseTtlMs;
     this.gates = new Map();
-    this._inFlightResumes = new Set();
+    this._inFlightResumes = new Map();
 
     if (this.stateFilePath) {
       this._loadFromDisk();
     }
+  }
+
+  _isResumeClaimStale(gate, nowMs) {
+    if (!gate || gate.resumeStatus !== 'IN_PROGRESS') return false;
+    const ownerPid = gate.resumeOwnerPid;
+    if (Number.isInteger(ownerPid) && ownerPid > 0 && !isProcessAlive(ownerPid)) {
+      return true;
+    }
+    if (
+      Number.isFinite(gate.resumeStartedAtMs) &&
+      nowMs - gate.resumeStartedAtMs >= this.resumeLeaseTtlMs
+    ) {
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -531,6 +565,9 @@ export class AsyncHitlSlackGate {
       reviewer: null,
       decisionReason: null,
       resumeStatus: null,
+      resumeClaimId: null,
+      resumeOwnerPid: null,
+      resumeStartedAtMs: null,
       resumeError: null,
       resumedResult: null
     };
@@ -708,7 +745,12 @@ export class AsyncHitlSlackGate {
           typeof onResume === 'function';
 
         if (canResumeApproved) {
-          if (this._inFlightResumes.has(gateId)) {
+          const isPersistedInProgress = gate.resumeStatus === 'IN_PROGRESS';
+          const isClaimStale = isPersistedInProgress && this._isResumeClaimStale(gate, nowMs);
+          if (
+            (isPersistedInProgress && !isClaimStale) ||
+            (this._inFlightResumes.has(gateId) && !isClaimStale)
+          ) {
             return {
               earlyReturn: {
                 ok: false,
@@ -724,12 +766,16 @@ export class AsyncHitlSlackGate {
               }
             };
           }
-          if (gate.resumeStatus !== 'PENDING' && gate.resumeStatus !== 'FAILED') {
-            gate.resumeStatus = 'PENDING';
-            this._persistToDisk();
-          }
+          const myClaimId = crypto.randomUUID();
+          gate.resumeStatus = 'IN_PROGRESS';
+          gate.resumeClaimId = myClaimId;
+          gate.resumeOwnerPid = process.pid;
+          gate.resumeStartedAtMs = nowMs;
+          gate.resumeError = null;
+          this._persistToDisk();
           return {
             shouldResume: true,
+            resumeClaimId: myClaimId,
             gateSnapshot: structuredClone(gate),
             isRetryResume: true
           };
@@ -773,17 +819,23 @@ export class AsyncHitlSlackGate {
         };
       }
 
+      const shouldResume = decision === 'APPROVED' && typeof onResume === 'function';
+      const myClaimId = shouldResume ? crypto.randomUUID() : null;
       gate.status = decision;
       gate.decidedAtMs = nowMs;
       gate.decidedAt = new Date(nowMs).toISOString();
       gate.reviewer = reviewer;
       gate.decisionReason = reason;
-      gate.resumeStatus = decision === 'APPROVED' ? 'PENDING' : null;
+      gate.resumeStatus = decision === 'APPROVED' ? (shouldResume ? 'IN_PROGRESS' : 'PENDING') : null;
+      gate.resumeClaimId = myClaimId;
+      gate.resumeOwnerPid = shouldResume ? process.pid : null;
+      gate.resumeStartedAtMs = shouldResume ? nowMs : null;
       gate.resumeError = null;
       this._persistToDisk();
 
       return {
-        shouldResume: decision === 'APPROVED' && typeof onResume === 'function',
+        shouldResume,
+        resumeClaimId: myClaimId,
         gateSnapshot: structuredClone(gate),
         isRetryResume: false
       };
@@ -798,32 +850,55 @@ export class AsyncHitlSlackGate {
     let finalGate = phaseA.gateSnapshot;
 
     if (phaseA.shouldResume) {
-      this._inFlightResumes.add(gateId);
+      const myClaimId = phaseA.resumeClaimId;
+      this._inFlightResumes.set(gateId, myClaimId);
       try {
         resumedResult = await onResume(structuredClone(phaseA.gateSnapshot));
-        resumed = true;
-        finalGate = this._withStateLock(() => {
+        const commitOutcome = this._withStateLock(() => {
           const current = this.gates.get(gateId);
-          if (current) {
+          if (current && current.resumeClaimId === myClaimId) {
             current.resumeStatus = 'COMPLETED';
             current.resumedResult = resumedResult;
             current.resumeError = null;
+            current.resumeOwnerPid = null;
+            current.resumeStartedAtMs = null;
             this._persistToDisk();
-            return structuredClone(current);
+            return { committed: true, gate: structuredClone(current) };
           }
-          return phaseA.gateSnapshot;
+          return {
+            committed: false,
+            gate: current ? structuredClone(current) : phaseA.gateSnapshot
+          };
         });
+        finalGate = commitOutcome.gate;
+        if (!commitOutcome.committed) {
+          return {
+            ok: false,
+            tool: 'krusch_hitl_webhook',
+            summary: `HITL gate ${gateId} resume claim was superseded before completion.`,
+            data: {
+              status: 'RESUME_SUPERSEDED',
+              gate: finalGate,
+              resumed: false,
+              resumedResult: null
+            }
+          };
+        }
+        resumed = true;
       } catch (err) {
         const errMsg = err?.message || String(err);
         finalGate = this._withStateLock(() => {
           const current = this.gates.get(gateId);
-          if (current) {
+          if (current && current.resumeClaimId === myClaimId) {
             current.resumeStatus = 'FAILED';
             current.resumeError = errMsg;
+            current.resumeClaimId = null;
+            current.resumeOwnerPid = null;
+            current.resumeStartedAtMs = null;
             this._persistToDisk();
             return structuredClone(current);
           }
-          return phaseA.gateSnapshot;
+          return current ? structuredClone(current) : phaseA.gateSnapshot;
         });
         return {
           ok: false,
@@ -838,7 +913,9 @@ export class AsyncHitlSlackGate {
           }
         };
       } finally {
-        this._inFlightResumes.delete(gateId);
+        if (this._inFlightResumes.get(gateId) === myClaimId) {
+          this._inFlightResumes.delete(gateId);
+        }
       }
     }
 

@@ -246,9 +246,16 @@ export function renderFactoryControlRoomHtml() {
       </svg>
       <span>KRUSCH <strong>SOFTWARE FACTORY</strong> // 3-TIER CONTROL ROOM</span>
     </div>
-    <div class="status-pill" id="bridge-status">
-      <span class="dot"></span>
-      <span>ACID Bridge Active · 3-Tier MCP Ready</span>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <div style="display:flex;align-items:center;gap:6px;">
+        <input id="bridge-token-input" type="password" placeholder="Bridge token (if enabled)" style="width:190px;padding:6px 10px;font-size:11.5px;" aria-label="Bridge Bearer Token" />
+        <button class="secondary" style="padding:6px 10px;font-size:11.5px;" onclick="saveBridgeToken()">Set Token</button>
+        <button class="secondary" style="padding:6px 10px;font-size:11.5px;" onclick="clearBridgeToken()">Clear</button>
+      </div>
+      <div class="status-pill" id="bridge-status">
+        <span class="dot"></span>
+        <span>ACID Bridge Active · 3-Tier MCP Ready</span>
+      </div>
     </div>
   </header>
 
@@ -351,15 +358,81 @@ export function renderFactoryControlRoomHtml() {
   </main>
 
   <script>
+    const TOKEN_STORAGE_KEY = 'krusch_bridge_token';
+
+    function getBridgeToken() {
+      try {
+        return (sessionStorage.getItem(TOKEN_STORAGE_KEY) || '').trim();
+      } catch (_) {
+        return '';
+      }
+    }
+
+    function saveBridgeToken() {
+      const input = document.getElementById('bridge-token-input');
+      const val = (input?.value || '').trim();
+      try {
+        if (val) sessionStorage.setItem(TOKEN_STORAGE_KEY, val);
+        else sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+      } catch (_) {}
+      setAuthBadge(val ? 'Token Saved' : 'No Token');
+      runAstBlastRadius();
+      runRouteTicket();
+    }
+
+    function clearBridgeToken() {
+      try {
+        sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+      } catch (_) {}
+      const input = document.getElementById('bridge-token-input');
+      if (input) input.value = '';
+      setAuthBadge('ACID Bridge Active · 3-Tier MCP Ready');
+    }
+
+    function setAuthBadge(label) {
+      const pill = document.getElementById('bridge-status');
+      if (!pill) return;
+      const span = pill.querySelector('span:last-child');
+      if (span) span.textContent = label;
+    }
+
+    async function apiFetch(url, options = {}) {
+      const headers = Object.assign({}, options.headers || {});
+      const token = getBridgeToken();
+      if (token && !headers.Authorization && !headers.authorization) {
+        headers.Authorization = 'Bearer ' + token;
+      }
+      const res = await fetch(url, Object.assign({}, options, { headers }));
+      let data = null;
+      try {
+        data = await res.json();
+      } catch (_) {
+        data = null;
+      }
+      if (res.status === 401) {
+        setAuthBadge('Auth Required (401)');
+        const msg = (data && data.error) || 'Unauthorized (401): Set a valid KRUSCH_BRIDGE_TOKEN in the header bar.';
+        const err = new Error(msg);
+        err.status = 401;
+        throw err;
+      }
+      if (!res.ok) {
+        const msg = (data && data.error) || ('HTTP ' + res.status + ' error calling ' + url);
+        const err = new Error(msg);
+        err.status = res.status;
+        throw err;
+      }
+      return data;
+    }
+
     async function hydrateMemoryState() {
       const box = document.getElementById('memory-output');
       box.textContent = 'Hydrating Tier 1 state from krusch-context-mcp...';
       try {
-        const res = await fetch('/api/state?project=krusch');
-        const data = await res.json();
+        const data = await apiFetch('/api/state?project=krusch');
         box.textContent = data.stateMarkdown || JSON.stringify(data, null, 2);
       } catch (err) {
-        box.textContent = 'Error: ' + err.message;
+        box.textContent = (err.status === 401 ? '🔒 ' : 'Error: ') + err.message;
       }
     }
 
@@ -368,15 +441,14 @@ export function renderFactoryControlRoomHtml() {
       const code = document.getElementById('nudge-input').value;
       box.textContent = 'Running pre_commit invariant audit via krusch_context_nudge...';
       try {
-        const res = await fetch('/api/nudge', {
+        const data = await apiFetch('/api/nudge', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ trigger: 'pre_commit', code })
         });
-        const data = await res.json();
         box.textContent = data.result || JSON.stringify(data, null, 2);
       } catch (err) {
-        box.textContent = 'Error: ' + err.message;
+        box.textContent = (err.status === 401 ? '🔒 ' : 'Error: ') + err.message;
       }
     }
 
@@ -388,12 +460,11 @@ export function renderFactoryControlRoomHtml() {
     async function runAstBlastRadius() {
       const sym = document.getElementById('ast-symbol').value.trim();
       const box = document.getElementById('ast-output');
+      const metric = document.getElementById('ast-metric-val');
       box.textContent = 'Scanning repository AST & caller/callee edges...';
       try {
-        const res = await fetch('/api/ast/graph?symbol=' + encodeURIComponent(sym));
-        const data = await res.json();
-        document.getElementById('ast-metric-val').textContent =
-          data.totalSymbols + ' Syms · ' + data.durationMs + 'ms';
+        const data = await apiFetch('/api/ast/graph?symbol=' + encodeURIComponent(sym));
+        metric.textContent = (data.totalSymbols ?? 0) + ' Syms · ' + (data.durationMs ?? 0) + 'ms';
         const lines = [];
         lines.push('📁 Repo: ' + data.projectPath + ' (' + data.filesScanned + ' files, ' + data.totalSymbols + ' AST symbols in ' + data.durationMs + 'ms)');
         if (data.targetSymbol) {
@@ -410,7 +481,13 @@ export function renderFactoryControlRoomHtml() {
         }
         box.textContent = lines.join('\\n');
       } catch (err) {
-        box.textContent = 'Error: ' + err.message;
+        if (err.status === 401) {
+          metric.textContent = 'Auth Required';
+          box.textContent = '🔒 ' + err.message;
+        } else {
+          metric.textContent = 'Unavailable';
+          box.textContent = 'Error: ' + err.message;
+        }
       }
     }
 
@@ -423,15 +500,14 @@ export function renderFactoryControlRoomHtml() {
       const prompt = document.getElementById('route-prompt').value;
       const box = document.getElementById('route-output');
       try {
-        const res = await fetch('/api/route', {
+        const data = await apiFetch('/api/route', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ prompt })
         });
-        const data = await res.json();
         box.textContent = JSON.stringify(data, null, 2);
       } catch (err) {
-        box.textContent = 'Error: ' + err.message;
+        box.textContent = (err.status === 401 ? '🔒 ' : 'Error: ') + err.message;
       }
     }
 
@@ -439,11 +515,10 @@ export function renderFactoryControlRoomHtml() {
       const box = document.getElementById('route-output');
       box.textContent = 'Verifying SHA-256 system prefix parity across Claude, Gemini, and Ollama...';
       try {
-        const res = await fetch('/api/harness/verify-models', { method: 'POST' });
-        const data = await res.json();
+        const data = await apiFetch('/api/harness/verify-models', { method: 'POST' });
         box.textContent = JSON.stringify(data, null, 2);
       } catch (err) {
-        box.textContent = 'Error: ' + err.message;
+        box.textContent = (err.status === 401 ? '🔒 ' : 'Error: ') + err.message;
       }
     }
 
@@ -451,15 +526,14 @@ export function renderFactoryControlRoomHtml() {
       const box = document.getElementById('harness-output');
       box.textContent = 'Running 7-Step Write Invariant & Drift Refusal Proof...';
       try {
-        const res = await fetch('/api/harness/demo-invariant', { method: 'POST' });
-        const data = await res.json();
+        const data = await apiFetch('/api/harness/demo-invariant', { method: 'POST' });
         if (data.steps) {
           box.textContent = data.steps.join('\\n') + '\\n\\nCompleted in ' + data.durationMs + 'ms (status: ' + (data.ok ? 'VERIFIED' : 'FAILED') + ')';
         } else {
           box.textContent = JSON.stringify(data, null, 2);
         }
       } catch (err) {
-        box.textContent = 'Error: ' + err.message;
+        box.textContent = (err.status === 401 ? '🔒 ' : 'Error: ') + err.message;
       }
     }
 
@@ -468,22 +542,29 @@ export function renderFactoryControlRoomHtml() {
       const goal = document.getElementById('route-prompt').value || 'Modernize legacy module with 2PC verification';
       box.textContent = 'Enqueuing ticket into ACID State Machine...';
       try {
-        const res = await fetch('/api/harness/run', {
+        const data = await apiFetch('/api/harness/run', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ goal, useMock: true, autoApprove: false })
         });
-        const data = await res.json();
+        if (!data || !data.taskId) {
+          box.textContent = 'Error: Bridge did not return a valid taskId.';
+          return;
+        }
         await new Promise(r => setTimeout(r, 350));
-        const statusRes = await fetch('/api/harness/status?taskId=' + encodeURIComponent(data.taskId));
-        const statusData = await statusRes.json();
+        const statusData = await apiFetch('/api/harness/status?taskId=' + encodeURIComponent(data.taskId));
         box.textContent = JSON.stringify({ launched: data, taskState: statusData }, null, 2);
       } catch (err) {
-        box.textContent = 'Error: ' + err.message;
+        box.textContent = (err.status === 401 ? '🔒 ' : 'Error: ') + err.message;
       }
     }
 
-    // Initial load
+    // Restore token input from sessionStorage and perform initial load
+    const storedToken = getBridgeToken();
+    const tokenInput = document.getElementById('bridge-token-input');
+    if (storedToken && tokenInput) {
+      tokenInput.value = storedToken;
+    }
     runAstBlastRadius();
     runRouteTicket();
   </script>

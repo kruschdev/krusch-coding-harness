@@ -209,8 +209,13 @@ function testRegexStateless(regex, input) {
 }
 
 const SUDO_VALUE_FLAGS = new Set([
-  '-u', '-g', '-C', '-h', '-p', '-t', '-U',
-  '--user', '--group', '--close-from', '--host', '--prompt', '--type', '--other-user'
+  '-u', '-g', '-C', '-h', '-p', '-t', '-U', '-D', '-r', '-R', '-T',
+  '--user', '--group', '--close-from', '--host', '--prompt', '--type', '--other-user',
+  '--chdir', '--role', '--chroot', '--command-timeout'
+]);
+
+const ENV_VALUE_FLAGS = new Set([
+  '-u', '--unset', '-C', '--chdir', '-S', '--split-string', '-a', '--argv0'
 ]);
 
 /**
@@ -244,11 +249,15 @@ function matchesRootOrHomeWipe(normalizedInput) {
       }
       if (tok === 'sudo' || tok === 'env' || tok === 'command' || tok === 'nohup') {
         const isSudo = tok === 'sudo';
+        const isEnv = tok === 'env';
         idx++;
         while (idx < rawTokens.length && rawTokens[idx].startsWith('-')) {
           const flag = rawTokens[idx];
           idx++;
-          if (isSudo && SUDO_VALUE_FLAGS.has(flag) && idx < rawTokens.length) {
+          if (flag === '--') {
+            break;
+          }
+          if (((isSudo && SUDO_VALUE_FLAGS.has(flag)) || (isEnv && ENV_VALUE_FLAGS.has(flag))) && idx < rawTokens.length) {
             idx++;
           }
         }

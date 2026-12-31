@@ -17,6 +17,9 @@ import { KruschVerificationContract } from '../verify/contract.js';
 import { generateUnifiedDiff } from '../utils/diff-patch.js';
 import { closePool } from '../brain/pool.js';
 import { GeminiAdapter } from '../models/providers/gemini.js';
+import { OpenRouterAdapter } from '../models/providers/openrouter.js';
+import { OllamaAdapter } from '../models/providers/ollama.js';
+import { ModelRegistry } from '../models/registry.js';
 import { renderFactoryControlRoomHtml } from './factory-ui.js';
 import { AsyncHitlSlackGate } from '../approvals/hitl-slack-gate.js';
 import { CostKillSwitchMiddleware } from '../router/cost-killswitch.js';
@@ -306,13 +309,13 @@ export async function routePipeline(prompt = '') {
       null;
 
     const isHeavy = complexity >= 0.45 || role === 'reasoning_deep';
-    const recommendedProvider = role === 'code' ? 'anthropic' : isHeavy ? 'gemini' : 'ollama';
     const recommendedModel =
       role === 'code'
         ? 'claude-3-7-sonnet'
         : isHeavy
           ? 'gemini-4-argon'
           : 'qwen2.5-coder:7b';
+    const recommendedProvider = ModelRegistry.resolveProviderForModel(recommendedModel);
     const durationMs = performance.now() - t0;
 
     return {
@@ -353,13 +356,14 @@ export async function routePipeline(prompt = '') {
 }
 
 function inferProviderForModel(modelId = '') {
-  const id = String(modelId || '').toLowerCase();
-  if (id.startsWith('mock/')) return 'mock';
-  if (id.startsWith('ollama/') || (!id.includes('/') && id.includes(':'))) return 'ollama';
-  if (id.startsWith('gemini/') || id.startsWith('gemini-')) return 'gemini';
-  if (id.startsWith('google/gemini-')) return 'gemini';
-  if (id.includes('claude')) return 'anthropic';
-  return 'openrouter';
+  return ModelRegistry.resolveProviderForModel(modelId);
+}
+
+function parsePositiveFiniteTokenEstimate(raw, fallback) {
+  if (raw === null || raw === undefined || typeof raw === 'boolean') return fallback;
+  if (typeof raw === 'string' && raw.trim() === '') return fallback;
+  const num = Number(raw);
+  return Number.isFinite(num) && num > 0 ? num : fallback;
 }
 
 function semverGte(current, target) {
@@ -808,17 +812,22 @@ export function startBridgeServer(options = {}) {
         const taskId = `task_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
         const autoApprove = Boolean(body.autoApprove);
         const useMock = Boolean(body.useMock);
-        const targetModel = body.modelOverride || (useMock ? 'mock/deterministic' : 'gemini-4-argon');
+        const pinnedModel = body.modelOverride || null;
+        const router = new KruschCascadeRouter();
+        const initialRoute = router.route(goal, {
+          pinnedModel,
+          priorFailureCount: 0,
+        });
+        const targetModel = pinnedModel || initialRoute.modelId;
 
         const costCheck = costGuard.evaluatePreTurn({
           taskId,
           modelId: targetModel,
-          promptTokens: Number.isFinite(Number(body.estimatedPromptTokens))
-            ? Number(body.estimatedPromptTokens)
-            : 1000,
-          projectedCompletionTokens: Number.isFinite(Number(body.projectedCompletionTokens))
-            ? Number(body.projectedCompletionTokens)
-            : 2048,
+          promptTokens: parsePositiveFiniteTokenEstimate(body.estimatedPromptTokens, 1000),
+          projectedCompletionTokens: parsePositiveFiniteTokenEstimate(
+            body.projectedCompletionTokens,
+            2048,
+          ),
           turnMode: 'write',
         });
         if (!costCheck.ok) {
@@ -828,6 +837,48 @@ export function startBridgeServer(options = {}) {
         }
 
         const reservationId = costCheck.data?.reservationId ?? null;
+        let preflightReleased = false;
+        const releasePreflightOnce = () => {
+          if (
+            !preflightReleased &&
+            reservationId !== null &&
+            typeof costGuard.releaseReservation === 'function'
+          ) {
+            preflightReleased = true;
+            try {
+              costGuard.releaseReservation(taskId, reservationId);
+            } catch (_) {}
+          }
+        };
+        const taskCostGuard = {
+          evaluatePreTurn: (params) => {
+            if (params?.taskId === taskId) {
+              releasePreflightOnce();
+            }
+            return costGuard.evaluatePreTurn(params);
+          },
+          ...(typeof costGuard.recordTurnSpend === 'function'
+            ? { recordTurnSpend: (params) => costGuard.recordTurnSpend(params) }
+            : {}),
+          ...(typeof costGuard.releaseReservation === 'function'
+            ? { releaseReservation: (tId, resId) => costGuard.releaseReservation(tId, resId) }
+            : {}),
+        };
+
+        let settleBridgeTask = null;
+        const trackedLaunchPromise = new Promise((resolve) => {
+          settleBridgeTask = resolve;
+        });
+        activeBridgeTasks.add(trackedLaunchPromise);
+        const finalizeBridgeTask = () => {
+          activeBridgeTasks.delete(trackedLaunchPromise);
+          releasePreflightOnce();
+          if (settleBridgeTask) {
+            settleBridgeTask();
+            settleBridgeTask = null;
+          }
+        };
+
         try {
           await KruschStateManager.createTask({
             id: taskId,
@@ -835,36 +886,34 @@ export function startBridgeServer(options = {}) {
             projectPath,
             phase: 'INIT',
           });
-        } catch (createErr) {
-          costGuard.releaseReservation(taskId, reservationId);
-          throw createErr;
-        }
 
-        const harness = new KruschStateMachine({
-          autoApprove,
-          useMock,
-          simulateMockTrajectory: useMock,
-          pinnedModel: body.modelOverride || null,
-        });
-
-        const runPromise = harness
-          .runTask({
-            taskId,
-            goal,
-            projectPath,
-            modelOverride: body.modelOverride || null,
+          const harness = new KruschStateMachine({
             autoApprove,
-          })
-          .catch((err) => {
-            console.error(`[krusch:bridge] Background task ${taskId} error:`, err.message);
+            useMock,
+            simulateMockTrajectory: useMock,
+            pinnedModel,
+            costGuard: taskCostGuard,
           });
 
-        const onDone = () => {
-          activeBridgeTasks.delete(runPromise);
-          costGuard.releaseReservation(taskId, reservationId);
-        };
-        activeBridgeTasks.add(runPromise);
-        runPromise.then(onDone, onDone);
+          const runPromise = Promise.resolve()
+            .then(() =>
+              harness.runTask({
+                taskId,
+                goal,
+                projectPath,
+                modelOverride: pinnedModel,
+                autoApprove,
+                costGuard: taskCostGuard,
+              }),
+            )
+            .catch((err) => {
+              console.error(`[krusch:bridge] Background task ${taskId} error:`, err.message);
+            });
+          runPromise.then(finalizeBridgeTask, finalizeBridgeTask);
+        } catch (launchErr) {
+          finalizeBridgeTask();
+          throw launchErr;
+        }
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ taskId, status: 'STARTED', phase: 'INIT' }));
@@ -908,7 +957,7 @@ export function startBridgeServer(options = {}) {
           status: d.status,
           patch:
             d.diff_patch ||
-            generateUnifiedDiff(d.file_path, d.original_content || '', d.staged_content || ''),
+            generateUnifiedDiff(d.file_path, d.original_content, d.staged_content),
           sha256: d.sha256_hash,
           leaseExpiresAt: d.lease_expires_at,
         }));
@@ -948,12 +997,21 @@ export function startBridgeServer(options = {}) {
           diffIds,
           task.project_path || process.cwd(),
         );
-        const remainingPending = await KruschStateManager.getPendingDiffs(body.taskId);
-        if (remainingPending.length === 0) {
+        const allDiffs = await KruschStateManager.getStagedDiffs(body.taskId);
+        const blockingStatuses = new Set(['PENDING', 'APPLYING', 'REJECTED']);
+        const remainingBlockers = (Array.isArray(allDiffs) ? allDiffs : [])
+          .filter((d) => blockingStatuses.has(String(d?.status || '').toUpperCase()))
+          .map((d) => ({
+            id: d.id,
+            status: d.status,
+            filePath: d.file_path ?? null,
+          }));
+        const committed = remainingBlockers.length === 0;
+        if (committed) {
           await KruschStateManager.updateTask(body.taskId, { phase: 'COMMITTED' });
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(result));
+        res.end(JSON.stringify({ ...result, committed, remainingBlockers }));
         return;
       }
 
@@ -1089,25 +1147,38 @@ export function startBridgeServer(options = {}) {
     try {
       server.close();
     } catch (_) {}
-    if (activeBridgeTasks.size > 0) {
-      let drainTimer = null;
+    const deadlineAt = Date.now() + shutdownTimeoutMs;
+    const awaitWithinDeadline = async (workPromise) => {
+      const remainingMs = deadlineAt - Date.now();
+      if (remainingMs <= 0) return false;
+      let timer = null;
       try {
-        await Promise.race([
-          Promise.allSettled(Array.from(activeBridgeTasks)),
+        return await Promise.race([
+          Promise.resolve(workPromise).then(
+            () => true,
+            () => true,
+          ),
           new Promise((resolve) => {
-            drainTimer = setTimeout(resolve, shutdownTimeoutMs);
+            timer = setTimeout(() => resolve(false), remainingMs);
           }),
         ]);
       } finally {
-        if (drainTimer) clearTimeout(drainTimer);
+        if (timer) clearTimeout(timer);
       }
+    };
+    if (activeBridgeTasks.size > 0) {
+      await awaitWithinDeadline(Promise.allSettled(Array.from(activeBridgeTasks)));
     }
-    try {
-      await contextClient.stop();
-    } catch (_) {}
-    try {
-      await closePool();
-    } catch (_) {}
+    await awaitWithinDeadline(
+      Promise.resolve()
+        .then(() => contextClient.stop())
+        .catch(() => {}),
+    );
+    await awaitWithinDeadline(
+      Promise.resolve()
+        .then(() => closePool())
+        .catch(() => {}),
+    );
     process.exit(0);
   };
   process.on('SIGINT', cleanup);
@@ -1219,6 +1290,7 @@ export async function runHeadlessCi(projectPathArg, options = {}) {
     phase: 'IMPLEMENT',
   });
 
+  let applyAttempted = false;
   try {
     const stagedDiffRecords = [];
     for (const entry of canonicalEntries) {
@@ -1231,7 +1303,7 @@ export async function runHeadlessCi(projectPathArg, options = {}) {
         filePath: canonRel,
         originalContent: orig,
         stagedContent: staged,
-        diffPatch: item.diffPatch || generateUnifiedDiff(canonRel, orig ?? '', staged),
+        diffPatch: item.diffPatch || generateUnifiedDiff(canonRel, orig, staged),
       });
       stagedDiffRecords.push(record);
       console.log(`  ✓ Staged '${canonRel}' (Diff ID #${record.id})`);
@@ -1251,6 +1323,11 @@ export async function runHeadlessCi(projectPathArg, options = {}) {
       stdout: verifResult.stdout,
       stderr: verifResult.stderr,
       durationMs: verifResult.durationMs || 0,
+      sandboxType: verifResult.sandboxType ?? 'process',
+      sandboxConfig: verifResult.sandboxConfig ?? {},
+      envSnapshot: verifResult.envSnapshot ?? {},
+      fileManifest: verifResult.fileManifest ?? [],
+      replayToken: verifResult.replayToken ?? null,
     });
 
     if (!verifResult.passed) {
@@ -1258,17 +1335,26 @@ export async function runHeadlessCi(projectPathArg, options = {}) {
     }
 
     await KruschStateManager.updateTask(taskId, { phase: 'APPROVAL_GATE' });
+    applyAttempted = true;
     const applyRes = await KruschStateManager.applyDiffBatch(taskId, null, projectPath);
     await KruschStateManager.updateTask(taskId, { phase: 'COMMITTED' });
-    console.log(`  ✓ 2PC Apply Journal #${applyRes.journalId}: Committed ${applyRes.appliedCount} file(s).`);
-    return { taskId, journalId: applyRes.journalId, appliedCount: applyRes.appliedCount };
+    const appliedCount = applyRes?.appliedCount ?? 0;
+    const journalId = applyRes?.journalId ?? null;
+    if (applyRes?.status === 'NOOP' || journalId === null) {
+      console.log(`  ✓ 2PC Apply NOOP: Committed ${appliedCount} file(s).`);
+    } else {
+      console.log(`  ✓ 2PC Apply Journal #${journalId}: Committed ${appliedCount} file(s).`);
+    }
+    return { taskId, journalId, appliedCount };
   } catch (err) {
-    try {
-      await KruschStateManager.abortTask(taskId, err?.message || 'Headless CI failure');
-    } catch (_) {
+    if (!applyAttempted) {
       try {
-        await KruschStateManager.rejectStagedDiff(taskId, null, err?.message || 'Headless CI failure');
-      } catch (_) {}
+        await KruschStateManager.abortTask(taskId, err?.message || 'Headless CI failure');
+      } catch (_) {
+        try {
+          await KruschStateManager.rejectStagedDiff(taskId, null, err?.message || 'Headless CI failure');
+        } catch (_) {}
+      }
     }
     throw err;
   }
@@ -1326,24 +1412,15 @@ export async function runVerifyModels() {
     .map((p) => p.text)
     .join('');
 
-  const openRouterPayload = {
-    model: 'anthropic/claude-3-7-sonnet',
-    messages: sharedMessages.map((m) => ({
-      role: m.role,
-      content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? ''),
-    })),
-  };
+  const openRouterPayload = OpenRouterAdapter.buildPayload(sharedMessages, [], {
+    modelId: 'anthropic/claude-3-7-sonnet',
+  });
   const openRouterSystemText =
     openRouterPayload.messages.find((m) => m.role === 'system')?.content || '';
 
-  const ollamaPayload = {
-    model: 'qwen3-coder-30b-moe:latest',
-    messages: sharedMessages.map((m) => ({
-      role: m.role,
-      content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? ''),
-    })),
-    stream: false,
-  };
+  const ollamaPayload = OllamaAdapter.buildPayload(sharedMessages, [], {
+    modelId: 'qwen3-coder-30b-moe:latest',
+  });
   const ollamaSystemText =
     ollamaPayload.messages.find((m) => m.role === 'system')?.content || '';
 

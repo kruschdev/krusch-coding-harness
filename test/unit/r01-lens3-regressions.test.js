@@ -62,6 +62,8 @@ test('R01-L3 #1: Bridge handles malformed URLs with 400 and brackets IPv6 hosts'
   assert.equal(process.listenerCount('SIGTERM'), sigtermBefore);
 
   // Best-effort IPv6 loopback check (skip cleanly if IPv6 loopback disabled on host)
+  const prevBridgeToken = process.env.KRUSCH_BRIDGE_TOKEN;
+  delete process.env.KRUSCH_BRIDGE_TOKEN;
   let ipv6Server = null;
   try {
     ipv6Server = startBridgeServer({ port: 0, host: '::1' });
@@ -80,6 +82,8 @@ test('R01-L3 #1: Bridge handles malformed URLs with 400 and brackets IPv6 hosts'
     if (ipv6Server) {
       await new Promise((r) => ipv6Server.close(r));
     }
+    if (prevBridgeToken === undefined) delete process.env.KRUSCH_BRIDGE_TOKEN;
+    else process.env.KRUSCH_BRIDGE_TOKEN = prevBridgeToken;
   }
 });
 
@@ -331,6 +335,7 @@ test('R01-L3 #5, #6, #7, #9b: Bridge enforces GET auth, raw=true token, AST path
   const origGetTask = KruschStateManager.getTask;
   const origApplyBatch = KruschStateManager.applyDiffBatch;
   const origGetPending = KruschStateManager.getPendingDiffs;
+  const origGetStaged = KruschStateManager.getStagedDiffs;
   const origUpdateTask = KruschStateManager.updateTask;
   const origCreateTask = KruschStateManager.createTask;
 
@@ -341,6 +346,7 @@ test('R01-L3 #5, #6, #7, #9b: Bridge enforces GET auth, raw=true token, AST path
   KruschStateManager.getTask = async (id) => ({ id, project_path: REPO_ROOT, phase: 'APPROVAL_GATE' });
   KruschStateManager.applyDiffBatch = async () => ({ status: 'APPLIED', appliedCount: 1, journalId: 1 });
   KruschStateManager.getPendingDiffs = async () => [{ id: 2, status: 'PENDING' }];
+  KruschStateManager.getStagedDiffs = async () => [{ id: 2, status: 'PENDING', file_path: 'src/a.js' }];
   KruschStateManager.updateTask = async (_id, params) => {
     updatedPhase = params.phase;
     return {};
@@ -429,6 +435,7 @@ test('R01-L3 #5, #6, #7, #9b: Bridge enforces GET auth, raw=true token, AST path
     KruschStateManager.getTask = origGetTask;
     KruschStateManager.applyDiffBatch = origApplyBatch;
     KruschStateManager.getPendingDiffs = origGetPending;
+    KruschStateManager.getStagedDiffs = origGetStaged;
     KruschStateManager.updateTask = origUpdateTask;
     KruschStateManager.createTask = origCreateTask;
     if (prevToken === undefined) delete process.env.KRUSCH_BRIDGE_TOKEN;
@@ -476,7 +483,7 @@ test('R01-L3 #8: runHeadlessCi canonicalizes paths, checks write root boundaries
     };
     KruschStateManager.updateTask = async () => ({});
     KruschStateManager.recordVerificationRun = async () => ({});
-    KruschStateManager.applyDiffBatch = async () => ({ journalId: 1, appliedCount: 0 });
+    KruschStateManager.applyDiffBatch = async () => ({ status: 'NOOP', appliedCount: 0 });
     KruschVerificationContract.runInStagedTree = async () => ({
       command: 'node -v',
       passed: true,
@@ -485,8 +492,10 @@ test('R01-L3 #8: runHeadlessCi canonicalizes paths, checks write root boundaries
       stderr: '',
       durationMs: 1,
     });
-    await runHeadlessCi(tmpDir, {});
+    const ciRes = await runHeadlessCi(tmpDir, {});
     assert.equal(createdPhase, 'IMPLEMENT');
+    assert.equal(ciRes.journalId, null);
+    assert.equal(ciRes.appliedCount, 0);
 
     // 4. New-file patch preserves null originalContent, and lease conflict aborts task
     const stagedOriginals = [];

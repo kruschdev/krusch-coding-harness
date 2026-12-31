@@ -14,7 +14,7 @@ dotenv.config({ path: path.resolve(__dirname, '../.env'), quiet: true });
 
 import { KruschStateMachine } from '../src/workflow/state-machine.js';
 import { KruschCascadeRouter, DEFAULT_SPECIALISTS } from '../src/router/cascade.js';
-import { KruschStateManager } from '../src/brain/state-manager.js';
+import { KruschStateManager, canonicalizePaths } from '../src/brain/state-manager.js';
 import { startMcpServer } from '../src/server/mcp-server.js';
 import { migrate } from '../db/migrate.js';
 import { query, pool, enableEphemeralMode } from '../src/brain/pool.js';
@@ -428,8 +428,8 @@ program
       for (const diff of task.stagedDiffs) {
         const patchStr = generateUnifiedDiff(
           diff.file_path,
-          diff.original_content || '',
-          diff.staged_content || ''
+          diff.original_content,
+          diff.staged_content
         );
         if (patchStr) {
           fullPatch += patchStr;
@@ -567,24 +567,68 @@ leaseCommand
 leaseCommand
   .command('unlock <filePath>')
   .description('Manually release a held lease on a file')
-  .option('-t, --task <taskId>', 'Specific holding task ID')
+  .option('-t, --task <taskId>', 'Specific holding task ID (allows cross-project unlock)')
+  .option('-p, --project <projectPath>', 'Explicit project path (allows cross-project unlock)')
   .action(async (filePath, options) => {
     try {
-      const leases = await KruschStateManager.listActiveLeases();
-      const target = leases.find(l => l.file_path === filePath && (!options.task || l.task_id === options.task));
+      const explicitProject = typeof options.project === 'string' && options.project.trim()
+        ? path.resolve(options.project.trim())
+        : null;
+      const explicitTask = typeof options.task === 'string' && options.task.trim()
+        ? options.task.trim()
+        : null;
+
+      let target = null;
+      if (explicitProject) {
+        const canon = canonicalizePaths(explicitProject, filePath);
+        const leases = await KruschStateManager.listActiveLeases(canon.projectPath);
+        target = leases.find(
+          l =>
+            l.project_path === canon.projectPath &&
+            l.file_path === canon.filePath &&
+            (!explicitTask || l.task_id === explicitTask),
+        );
+      } else if (explicitTask) {
+        const normalizedInput = String(filePath || '')
+          .replace(/\\/g, '/')
+          .replace(/^\.\/+/, '');
+        const leases = await KruschStateManager.listActiveLeases();
+        target = leases.find(l => {
+          if (l.task_id !== explicitTask) return false;
+          if (l.file_path === filePath || l.file_path === normalizedInput) return true;
+          try {
+            const canon = canonicalizePaths(l.project_path || process.cwd(), filePath);
+            return l.file_path === canon.filePath;
+          } catch {
+            return false;
+          }
+        });
+      } else {
+        const canon = canonicalizePaths(process.cwd(), filePath);
+        const leases = await KruschStateManager.listActiveLeases(canon.projectPath);
+        target = leases.find(
+          l => l.project_path === canon.projectPath && l.file_path === canon.filePath,
+        );
+      }
+
       if (!target) {
-        console.log(chalk.yellow(`No active lease found for file '${filePath}'.`));
+        const scopeHint = explicitProject
+          ? ` in project '${explicitProject}'`
+          : explicitTask
+            ? ` for task '${explicitTask}'`
+            : ` in '${process.cwd()}' (use --task <taskId> or --project <path> for cross-project unlocks)`;
+        console.log(chalk.yellow(`No active lease found for file '${filePath}'${scopeHint}.`));
         process.exit(0);
       }
 
-      const released = await KruschStateManager.releaseLease(target.task_id, filePath, target.project_path);
+      const released = await KruschStateManager.releaseLease(target.task_id, target.file_path, target.project_path);
       if (!released) {
         console.error(
-          chalk.red(`✗ Failed to release lease on '${filePath}' for task '${target.task_id}' (no matching active lease updated).`),
+          chalk.red(`✗ Failed to release lease on '${target.file_path}' for task '${target.task_id}' (no matching active lease updated).`),
         );
         process.exit(1);
       }
-      console.log(chalk.green(`✓ Successfully released lease on '${filePath}' held by task '${target.task_id}'.`));
+      console.log(chalk.green(`✓ Successfully released lease on '${target.file_path}' held by task '${target.task_id}'.`));
       process.exit(0);
     } catch (err) {
       console.error(chalk.red(`Error releasing lease: ${err.message}`));

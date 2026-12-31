@@ -464,11 +464,16 @@ export class CostKillSwitchMiddleware {
         idx = ledger.pendingReservations.findIndex((r) => r.id === reservationId);
       } else if (modelId) {
         const lowerModel = String(modelId).trim().toLowerCase();
-        idx = ledger.pendingReservations.findIndex(
-          (r) => String(r.modelId || '').trim().toLowerCase() === lowerModel
-        );
-      }
-      if (idx === -1 && reservationId === null) {
+        const matchingIndices = [];
+        for (let i = 0; i < ledger.pendingReservations.length; i++) {
+          if (String(ledger.pendingReservations[i].modelId || '').trim().toLowerCase() === lowerModel) {
+            matchingIndices.push(i);
+          }
+        }
+        if (matchingIndices.length === 1) {
+          idx = matchingIndices[0];
+        }
+      } else if (ledger.pendingReservations.length === 1) {
         idx = 0;
       }
       if (idx !== -1) {

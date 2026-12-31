@@ -699,10 +699,16 @@ export function startBridgeServer(options?: {
   allowedAstRoots?: string[];
   shutdownTimeoutMs?: number;
 }): http.Server;
+export interface HeadlessCiResult {
+  taskId: string;
+  journalId?: number | null;
+  appliedCount: number;
+}
+
 export function runHeadlessCi(
   projectPath?: string,
   options?: { patch?: string; goal?: string }
-): Promise<{ taskId: string; journalId: number; appliedCount: number }>;
+): Promise<HeadlessCiResult>;
 export function runVerifyModels(): Promise<{ sha256: string; length: number }>;
 export function runInvariantDemo(): Promise<{ ok: boolean }>;
 export function runBenchmark(options?: { iterations?: number }): Promise<{
