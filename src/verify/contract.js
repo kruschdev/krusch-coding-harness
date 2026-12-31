@@ -169,7 +169,8 @@ export class KruschVerificationContract {
 
     // If there are no staged diffs, run directly in projectPath (after capability validation)
     if (!stagedDiffs || stagedDiffs.length === 0) {
-      return KruschTestRunner.runCommand(effectiveCommand, projectPath, { timeoutMs });
+      const directResult = await KruschTestRunner.runCommand(effectiveCommand, projectPath, { timeoutMs });
+      return { ...directResult, sandboxType: 'process' };
     }
 
     // Build isolated staged tree sandbox in temp directory

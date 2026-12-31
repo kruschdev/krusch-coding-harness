@@ -14,6 +14,7 @@ import { KruschTools } from '../../src/tools/index.js';
 import { KruschVerificationContract } from '../../src/verify/contract.js';
 import { MockModelAdapter } from '../../src/models/providers/mock.js';
 import { OpenRouterAdapter } from '../../src/models/providers/openrouter.js';
+import { OllamaAdapter } from '../../src/models/providers/ollama.js';
 import { CostKillSwitchMiddleware } from '../../src/router/cost-killswitch.js';
 
 function sha256(str) {
@@ -613,6 +614,77 @@ test('R03-L2 #6: costGuard aligns projectedCompletionTokens with adapter maxToke
     restoreSM();
     restoreCtx();
     restoreFsm();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R04-L2 #1 & #2: empty-stagedDiffs direct execution tags sandboxType:process (exit 126 recorded, not BLOCKED) and Ollama propagates maxTokens as num_predict', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r04-l2-'));
+  let recordedRuns = 0;
+  const restoreSM = patchObject(KruschStateManager, {
+    getPendingDiffs: async () => [],
+    recordVerificationRun: async () => {
+      recordedRuns++;
+      return { id: recordedRuns };
+    }
+  });
+  const origFetch = globalThis.fetch;
+  try {
+    // 1. Empty stagedDiffs direct execution returns sandboxType:'process' so exit 126 is recorded as test failure
+    fs.writeFileSync(
+      path.join(dir, 'package.json'),
+      JSON.stringify({ name: 'r04-empty-126', scripts: { test: 'node -e "process.exit(126)"' } }),
+      'utf8'
+    );
+    const directRes = await KruschVerificationContract.runInStagedTree(dir, [], { command: 'npm test' });
+    assert.equal(directRes.exitCode, 126);
+    assert.equal(directRes.passed, false);
+    assert.equal(directRes.sandboxType, 'process');
+
+    const tools = new KruschTools('t-r04-direct-126', dir, { autoApprove: true });
+    const toolRes = await tools.executeTool('run_command', { command: 'npm test' }, { phase: 'VERIFY' });
+    assert.notEqual(toolRes.status, 'BLOCKED', 'Executed empty-diff npm test exiting 126 must not be BLOCKED');
+    assert.equal(toolRes.exitCode, 126);
+    assert.equal(recordedRuns, 1, 'Executed direct exit 126 must record a verification run');
+
+    // 2. OllamaAdapter.buildPayload & execute propagate maxTokens -> options.num_predict
+    const builtWithLimit = OllamaAdapter.buildPayload([{ role: 'user', content: 'hi' }], [], {
+      modelId: 'ollama/qwen2.5-coder:7b',
+      temperature: 0.2,
+      maxTokens: 256
+    });
+    assert.equal(builtWithLimit.options.num_predict, 256);
+
+    const builtWithoutLimit = OllamaAdapter.buildPayload([{ role: 'user', content: 'hi' }], [], {
+      modelId: 'ollama/qwen2.5-coder:7b',
+      temperature: 0.2
+    });
+    assert.equal('num_predict' in builtWithoutLimit.options, false);
+
+    let capturedBody = null;
+    globalThis.fetch = async (_url, init) => {
+      capturedBody = JSON.parse(init.body);
+      return {
+        ok: true,
+        json: async () => ({
+          message: { role: 'assistant', content: 'ok' },
+          done: true,
+          done_reason: 'stop',
+          prompt_eval_count: 10,
+          eval_count: 5
+        })
+      };
+    };
+    const adapter = new OllamaAdapter({ host: 'http://127.0.0.1:11434' });
+    await adapter.execute({
+      modelId: 'ollama/qwen2.5-coder:7b',
+      messages: [{ role: 'user', content: 'hi' }],
+      maxTokens: 256
+    });
+    assert.equal(capturedBody.options.num_predict, 256);
+  } finally {
+    globalThis.fetch = origFetch;
+    restoreSM();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -10,6 +10,7 @@ export class OllamaAdapter extends BaseModelAdapter {
   static buildPayload(messages = [], tools = [], options = {}) {
     const modelId = options.modelId || options.model || '';
     const temperature = options.temperature ?? 0.2;
+    const maxTokens = options.maxTokens;
     const cleanModel = String(modelId).replace(/^ollama\//i, '');
     const formattedMessages = (Array.isArray(messages) ? messages : []).map((m) => {
       const msg = {
@@ -49,13 +50,18 @@ export class OllamaAdapter extends BaseModelAdapter {
       return msg;
     });
 
+    const ollamaOptions = {
+      temperature
+    };
+    if (Number.isInteger(maxTokens) && maxTokens > 0) {
+      ollamaOptions.num_predict = maxTokens;
+    }
+
     const payload = {
       model: cleanModel,
       messages: formattedMessages,
       stream: false,
-      options: {
-        temperature
-      }
+      options: ollamaOptions
     };
 
     if (Array.isArray(tools) && tools.length > 0) {
@@ -65,11 +71,12 @@ export class OllamaAdapter extends BaseModelAdapter {
     return payload;
   }
 
-  async execute({ modelId, messages, tools = [], temperature = 0.2, signal }) {
+  async execute({ modelId, messages, tools = [], temperature = 0.2, maxTokens, signal }) {
     const startTime = Date.now();
     const payload = OllamaAdapter.buildPayload(messages, tools, {
       modelId,
-      temperature
+      temperature,
+      ...(Number.isInteger(maxTokens) && maxTokens > 0 ? { maxTokens } : {})
     });
 
     const res = await fetch(`${this.host}/api/chat`, {
