@@ -218,7 +218,7 @@ export class KruschVerificationContract {
           ) {
             return makeContractReject(`Verification Contract Violation: Staged path '${filePath}' escapes sandbox directory.`);
           }
-          if (relDest === 'node_modules' || relDest.startsWith(`node_modules${path.sep}`)) {
+          if (relDest.split(/[\\/]/).includes('node_modules')) {
             return makeContractReject(`Verification Contract Violation: Staged path '${filePath}' targets restricted directory 'node_modules'.`);
           }
 

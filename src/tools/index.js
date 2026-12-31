@@ -45,6 +45,8 @@ if (!openSqliteDb) {
   }
 }
 
+const EXECUTED_SANDBOX_TYPES = new Set(['bwrap', 'process_jail', 'node_permission', 'process']);
+
 function isHiddenTestsPath(relPath = '') {
   return /(?:^|\/)\.hidden_tests(?:\/|$)/i.test(String(relPath).replace(/\\/g, '/'));
 }
@@ -660,10 +662,13 @@ export class KruschTools {
           verificationCommand: this.verificationCommand
         }
       );
+      const hasExecutedSandbox =
+        typeof result?.sandboxType === 'string' &&
+        EXECUTED_SANDBOX_TYPES.has(result.sandboxType);
       const isCapabilityRejected =
         result?.status === 'BLOCKED' ||
         result?.sandboxType === 'rejected' ||
-        result?.exitCode === 126;
+        (result?.exitCode === 126 && !hasExecutedSandbox);
       if (isCapabilityRejected) {
         return {
           ...result,

@@ -16,10 +16,23 @@ export class OpenRouterAdapter extends BaseModelAdapter {
     const maxTokens = options.maxTokens ?? options.max_tokens ?? 4096;
     const payload = {
       model: modelId,
-      messages: (Array.isArray(messages) ? messages : []).map((m) => ({
-        ...m,
-        content: typeof m?.content === 'string' ? m.content : JSON.stringify(m?.content ?? ''),
-      })),
+      messages: (Array.isArray(messages) ? messages : []).map((m) => {
+        const rawContent = m?.content;
+        let content;
+        if (typeof rawContent === 'string' || Array.isArray(rawContent)) {
+          content = rawContent;
+        } else if (rawContent === null && m?.role === 'assistant') {
+          content = null;
+        } else if (rawContent === null || rawContent === undefined) {
+          content = '';
+        } else {
+          content = JSON.stringify(rawContent);
+        }
+        return {
+          ...m,
+          content,
+        };
+      }),
       temperature,
       max_tokens: maxTokens,
     };

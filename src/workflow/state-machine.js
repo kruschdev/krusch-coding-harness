@@ -103,6 +103,11 @@ export const RESUMABLE_CHECKPOINT_PHASES = Object.freeze([
 
 const PROTECTED_EVAL_SEGMENT_RE = /(?:^|[\\/])\.hidden_tests(?:[\\/]|$)/i;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const EXECUTED_SANDBOX_TYPES = new Set(['bwrap', 'process_jail', 'node_permission', 'process']);
+
+function isParentEscape(relPath) {
+  return relPath === '..' || relPath.startsWith(`..${path.sep}`) || relPath.split(/[\\/]/).includes('..');
+}
 
 function toFiniteNonNegativeNumber(val, fallback = 0) {
   if (
@@ -325,7 +330,7 @@ function validateCheckpointStagedDiffs(projectPath, rawSnapshots, verifyOriginal
     if (
       !relFromRoot ||
       relFromRoot === '.' ||
-      relFromRoot.startsWith('..') ||
+      isParentEscape(relFromRoot) ||
       path.isAbsolute(relFromRoot) ||
       PROTECTED_EVAL_SEGMENT_RE.test(relFromRoot)
     ) {
@@ -363,7 +368,7 @@ function validateCheckpointStagedDiffs(projectPath, rawSnapshots, verifyOriginal
     const realRelFromRoot = path.relative(canonical.projectPath, realTarget);
     if (
       realTarget !== fullDiskPath ||
-      realRelFromRoot.startsWith('..') ||
+      isParentEscape(realRelFromRoot) ||
       path.isAbsolute(realRelFromRoot) ||
       PROTECTED_EVAL_SEGMENT_RE.test(realRelFromRoot)
     ) {
@@ -1091,9 +1096,18 @@ Operating Workflow Rules:
       ];
 
       // Optional pre-turn cost guard evaluation
+      const isMockExecution = Boolean(this.options.useMock);
+      const costEvalModelId = isMockExecution ? 'mock/deterministic' : route.modelId;
+      const configuredMaxTokens =
+        Number.isInteger(this.options.maxTokens) && this.options.maxTokens > 0
+          ? this.options.maxTokens
+          : null;
+      const hasCostGuard = Boolean(activeCostGuard && typeof activeCostGuard.evaluatePreTurn === 'function');
+      const turnMaxTokens = hasCostGuard ? (configuredMaxTokens ?? 2048) : configuredMaxTokens;
       let costReservationId = null;
       let dispatchModelId = route.modelId;
-      if (activeCostGuard && typeof activeCostGuard.evaluatePreTurn === 'function') {
+      let costRecordModelId = costEvalModelId;
+      if (hasCostGuard) {
         const estimatedPromptTokens = Math.max(
           1,
           Math.ceil(JSON.stringify(turnMessages).length / 4)
@@ -1101,9 +1115,9 @@ Operating Workflow Rules:
         const turnMode = fsm.currentPhase === HARNESS_PHASES.PLAN ? 'read_only' : 'write';
         const preTurn = activeCostGuard.evaluatePreTurn({
           taskId: task.id,
-          modelId: route.modelId,
+          modelId: costEvalModelId,
           promptTokens: estimatedPromptTokens,
-          projectedCompletionTokens: 2048,
+          projectedCompletionTokens: turnMaxTokens,
           turnMode
         });
         if (!preTurn?.ok || preTurn?.data?.allowed === false) {
@@ -1122,8 +1136,11 @@ Operating Workflow Rules:
           return buildRunTaskResult(HARNESS_PHASES.ABORTED, haltReason);
         }
         costReservationId = preTurn?.data?.reservationId ?? null;
-        if (preTurn?.data?.effectiveModel && preTurn.data.effectiveModel !== route.modelId) {
-          dispatchModelId = preTurn.data.effectiveModel;
+        if (preTurn?.data?.effectiveModel && preTurn.data.effectiveModel !== costEvalModelId) {
+          costRecordModelId = preTurn.data.effectiveModel;
+          if (!isMockExecution) {
+            dispatchModelId = preTurn.data.effectiveModel;
+          }
         }
       }
 
@@ -1135,7 +1152,8 @@ Operating Workflow Rules:
           modelId: dispatchModelId,
           messages: turnMessages,
           tools: activeToolDefs,
-          verificationCommand: turnAuthoritativeVerifyCmd
+          verificationCommand: turnAuthoritativeVerifyCmd,
+          ...(turnMaxTokens !== null ? { maxTokens: turnMaxTokens } : {})
         });
       } catch (execErr) {
         if (activeCostGuard && typeof activeCostGuard.releaseReservation === 'function') {
@@ -1165,7 +1183,7 @@ Operating Workflow Rules:
         try {
           activeCostGuard.recordTurnSpend({
             taskId: task.id,
-            modelId: dispatchModelId,
+            modelId: costRecordModelId,
             promptTokens,
             completionTokens,
             cachedPromptTokens,
@@ -1214,6 +1232,7 @@ Operating Workflow Rules:
           role: 'user',
           content: truncationCheck.recoveryPrompt
         });
+        await persistTurnState();
         continue;
       }
 
@@ -1307,16 +1326,19 @@ Operating Workflow Rules:
 
         // Test failure analysis via KruschFailureClassifier
         if (toolCall.name === 'run_command') {
+          const hasExecutedSandbox =
+            typeof result?.sandboxType === 'string' &&
+            EXECUTED_SANDBOX_TYPES.has(result.sandboxType);
           const isPolicyOrBlocked =
             result?.status === 'APPROVAL_REQUIRED' ||
             result?.status === 'BLOCKED' ||
             result?.sandboxType === 'rejected' ||
-            result?.exitCode === 126 ||
+            (result?.exitCode === 126 && !hasExecutedSandbox) ||
             (Boolean(result?.error) && !Number.isInteger(result?.exitCode));
           if (isPolicyOrBlocked) {
             console.warn(`[krusch:guard] run_command did not execute verification (status: ${result?.status || result?.error || 'BLOCKED'}). Remaining in ${fsm.currentPhase}.`);
             const blockedPayload =
-              result && typeof result === 'object' && !result.status && (result.sandboxType === 'rejected' || result.exitCode === 126)
+              result && typeof result === 'object' && !result.status && (result.sandboxType === 'rejected' || (result.exitCode === 126 && !hasExecutedSandbox))
                 ? { ...result, status: 'BLOCKED' }
                 : result;
             messages.push({

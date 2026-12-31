@@ -135,6 +135,7 @@ test('R02-L2 #1: runInStagedTree allows ..notes.txt, rejects node_modules & esca
       assert.equal(symRes.exitCode, 126);
       assert.equal(symRes.status, 'BLOCKED');
       assert.equal(symRes.sandboxType, 'rejected');
+      assert.equal(fs.existsSync(path.join(outsideDir, 'nested', 'target.js')), false);
       assert.equal(fs.readFileSync(outsideFile, 'utf-8'), 'ORIGINAL_OUTSIDE');
     } finally {
       restoreCopy();
@@ -1060,11 +1061,10 @@ test('R02-L2 #14: ModelRegistry.resolveProviderForModel, OpenRouter/Ollama build
       return { text: 'ok', toolCalls: [], usage: { prompt_tokens: 100, completion_tokens: 50 }, latencyMs: 1 };
     };
     const sm = new KruschStateMachine({
-      useMock: true,
-      mockAdapter: mock,
       pinnedModel: 'openai/gpt-5',
       costGuard
     });
+    sm.registry.getAdapter = () => mock;
     const res = await sm.runTask({
       taskId: 't-cost-halt',
       goal: 'expensive task',
