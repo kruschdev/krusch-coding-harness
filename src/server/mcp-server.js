@@ -274,33 +274,44 @@ function createHarnessToolDispatcher(server) {
         const useMock = Boolean(args.useMock);
         const modelOverride = (typeof args.modelOverride === 'string' && args.modelOverride.trim()) ? args.modelOverride.trim() : null;
 
-        // Initialize task record synchronously so taskId is immediately valid
-        await KruschStateManager.createTask({
-          id: taskId,
-          goal: args.goal.trim(),
-          projectPath,
-          phase: 'INIT'
-        });
+        // Reserve activeTasks capacity BEFORE creating/launching task in PostgreSQL
+        const reservation = server.reserveTask(taskId);
 
-        // Launch execution asynchronously in background (non-blocking for stdio transport)
-        const harness = new KruschStateMachine({
-          autoApprove,
-          useMock,
-          simulateMockTrajectory: useMock,
-          pinnedModel: modelOverride
-        });
+        let taskPromise;
+        try {
+          // Initialize task record synchronously so taskId is immediately valid
+          await KruschStateManager.createTask({
+            id: taskId,
+            goal: args.goal.trim(),
+            projectPath,
+            phase: 'INIT'
+          });
 
-        const taskPromise = harness.runTask({
-          taskId,
-          goal: args.goal.trim(),
-          projectPath,
-          modelOverride,
-          autoApprove
-        }).catch(err => {
-          console.error(`[krusch:mcp] Background execution error for ${taskId}: ${err.message}`);
-        });
+          // Launch execution asynchronously in background (non-blocking for stdio transport)
+          const harness = new KruschStateMachine({
+            autoApprove,
+            useMock,
+            simulateMockTrajectory: useMock,
+            pinnedModel: modelOverride
+          });
 
-        server.registerTask(taskId, taskPromise);
+          taskPromise = harness.runTask({
+            taskId,
+            goal: args.goal.trim(),
+            projectPath,
+            modelOverride,
+            autoApprove
+          }).catch(err => {
+            console.error(`[krusch:mcp] Background execution error for ${taskId}: ${err.message}`);
+          });
+        } catch (launchErr) {
+          reservation.release();
+          throw launchErr;
+        }
+
+        reservation.attach(taskPromise, () => {
+          KruschStateManager.abortTask(taskId, 'MCP server shutdown timeout').catch(() => {});
+        });
 
         return {
           content: [{
@@ -470,10 +481,11 @@ export function createMcpServer(options = {}) {
   );
 
   const activeTasks = new Map();
+  const taskAborts = new Map();
   let isClosing = false;
   let closingPromise = null;
 
-  server.registerTask = (id, taskPromise) => {
+  const validateTaskSlot = (id) => {
     const taskKey = String(id || '').trim();
     if (!taskKey) {
       throw new McpError(ErrorCode.InvalidParams, 'Task ID must be a non-empty string');
@@ -493,17 +505,71 @@ export function createMcpServer(options = {}) {
         `Duplicate active task ID: ${taskKey}`
       );
     }
+    return taskKey;
+  };
+
+  const trackTaskPromise = (taskKey, taskPromise, onAbort = null) => {
     const tracked = Promise.resolve(taskPromise);
-    if (isClosing) {
-      throw new McpError(ErrorCode.InternalError, 'Cannot register task: MCP server is shutting down');
-    }
     activeTasks.set(taskKey, tracked);
-    tracked.finally(() => {
+    if (typeof onAbort === 'function') {
+      taskAborts.set(taskKey, onAbort);
+    }
+    const cleanup = () => {
       if (activeTasks.get(taskKey) === tracked) {
         activeTasks.delete(taskKey);
+        taskAborts.delete(taskKey);
       }
-    });
+    };
+    tracked.then(cleanup, cleanup);
     return tracked;
+  };
+
+  server.reserveTask = (id) => {
+    const taskKey = validateTaskSlot(id);
+    let resolvePlaceholder;
+    const placeholder = new Promise((resolve) => {
+      resolvePlaceholder = resolve;
+    });
+    activeTasks.set(taskKey, placeholder);
+    let settled = false;
+
+    return {
+      taskId: taskKey,
+      release: () => {
+        if (settled) return;
+        settled = true;
+        if (activeTasks.get(taskKey) === placeholder) {
+          activeTasks.delete(taskKey);
+          taskAborts.delete(taskKey);
+        }
+        resolvePlaceholder();
+      },
+      attach: (taskPromise, onAbort = null) => {
+        if (settled) {
+          return Promise.resolve(taskPromise);
+        }
+        settled = true;
+        if (isClosing) {
+          if (activeTasks.get(taskKey) === placeholder) {
+            activeTasks.delete(taskKey);
+            taskAborts.delete(taskKey);
+          }
+          resolvePlaceholder();
+          if (typeof onAbort === 'function') {
+            try { onAbort(); } catch (_) {}
+          }
+          throw new McpError(ErrorCode.InternalError, 'Cannot register task: MCP server is shutting down');
+        }
+        resolvePlaceholder();
+        return trackTaskPromise(taskKey, taskPromise, onAbort);
+      }
+    };
+  };
+
+  server.registerTask = (id, taskPromise, taskOptions = {}) => {
+    const taskKey = validateTaskSlot(id);
+    const onAbort = typeof taskOptions?.onAbort === 'function' ? taskOptions.onAbort : null;
+    return trackTaskPromise(taskKey, taskPromise, onAbort);
   };
 
   server.listTasks = () => Array.from(activeTasks.keys());
@@ -530,10 +596,15 @@ export function createMcpServer(options = {}) {
               timer = setTimeout(() => reject(new Error('MCP shutdown timeout')), shutdownTimeoutMs);
             })
           ]);
-        } catch (err) {
+        } catch (_err) {
           console.warn(
             `MCP shutdown timed out after ${Math.round(shutdownTimeoutMs / 1000)} s – forcing termination of remaining tasks`
           );
+          for (const abortFn of taskAborts.values()) {
+            try { abortFn(); } catch (_) {}
+          }
+          activeTasks.clear();
+          taskAborts.clear();
         } finally {
           if (timer) clearTimeout(timer);
         }
@@ -566,46 +637,73 @@ export function createMcpServer(options = {}) {
  * 7. krusch_abort: Explicitly abort task and unlock working tree leases.
  */
 export async function startMcpServer(options = {}) {
-  // Startup Crash Recovery & Lease Maintenance for long-lived MCP server
-  try {
-    const recovered = await KruschStateManager.recoverInFlightApplies();
-    if (recovered.length > 0) {
-      console.error(`[krusch:mcp] Recovered ${recovered.length} in-flight diff apply operation(s)`);
-    }
-    const pruned = await KruschStateManager.pruneExpiredLeases();
-    if (pruned.length > 0) {
-      console.error(`[krusch:mcp] Pruned ${pruned.length} expired file lease(s)`);
-    }
-  } catch (err) {
-    console.error(`[krusch:mcp] Startup recovery warning: ${err.message}`);
-  }
-
-  const server = createMcpServer(options);
-  await connectToolkitMcpServer(
-    'krusch-harness',
-    HARNESS_VERSION,
-    HARNESS_TOOLS,
-    createHarnessToolDispatcher(server),
-    {
-      server,
-      transport: options.transport,
-      validateArgs: false,
-      rethrowMcpError: true,
-    }
-  );
-  console.error('[krusch:mcp] Krusch MCP Server connected over stdio');
-
-  const shutdown = async () => {
-    console.error('[krusch:mcp] Shutting down...');
-    try { await server.close(); } catch (_) { }
-    try { await pool.end(); } catch (_) { }
-    process.exit(0);
+  const originalConsoleLog = console.log;
+  console.log = (...args) => {
+    console.error(...args);
   };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
-  process.stdin.on('close', shutdown);
+  let consoleRestored = false;
+  const restoreConsoleLog = () => {
+    if (!consoleRestored) {
+      consoleRestored = true;
+      console.log = originalConsoleLog;
+    }
+  };
 
-  return server;
+  try {
+    // Startup Crash Recovery & Lease Maintenance for long-lived MCP server
+    try {
+      const recovered = await KruschStateManager.recoverInFlightApplies();
+      if (recovered.length > 0) {
+        console.error(`[krusch:mcp] Recovered ${recovered.length} in-flight diff apply operation(s)`);
+      }
+      const pruned = await KruschStateManager.pruneExpiredLeases();
+      if (pruned.length > 0) {
+        console.error(`[krusch:mcp] Pruned ${pruned.length} expired file lease(s)`);
+      }
+    } catch (err) {
+      console.error(`[krusch:mcp] Startup recovery warning: ${err.message}`);
+    }
+
+    const server = createMcpServer(options);
+    const wrappedClose = server.close.bind(server);
+    server.close = async () => {
+      try {
+        return await wrappedClose();
+      } finally {
+        restoreConsoleLog();
+      }
+    };
+
+    await connectToolkitMcpServer(
+      'krusch-harness',
+      HARNESS_VERSION,
+      HARNESS_TOOLS,
+      createHarnessToolDispatcher(server),
+      {
+        server,
+        transport: options.transport,
+        validateArgs: false,
+        rethrowMcpError: true,
+      }
+    );
+    console.error('[krusch:mcp] Krusch MCP Server connected over stdio');
+
+    const shutdown = async () => {
+      console.error('[krusch:mcp] Shutting down...');
+      try { await server.close(); } catch (_) { }
+      try { await pool.end(); } catch (_) { }
+      restoreConsoleLog();
+      process.exit(0);
+    };
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
+    process.stdin.on('close', shutdown);
+
+    return server;
+  } catch (err) {
+    restoreConsoleLog();
+    throw err;
+  }
 }
 
 if (process.argv[1] && process.argv[1].endsWith('mcp-server.js')) {

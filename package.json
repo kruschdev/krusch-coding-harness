@@ -11,19 +11,19 @@
       "default": "./src/index.js"
     },
     "./hitl": {
-      "types": "./types/agentic-15.d.ts",
+      "types": "./types/hitl.d.ts",
       "default": "./src/approvals/hitl-slack-gate.js"
     },
     "./cost-killswitch": {
-      "types": "./types/agentic-15.d.ts",
+      "types": "./types/cost-killswitch.d.ts",
       "default": "./src/router/cost-killswitch.js"
     },
     "./browser-fallback": {
-      "types": "./types/agentic-15.d.ts",
+      "types": "./types/browser-fallback.d.ts",
       "default": "./src/tools/api-browser-fallback.js"
     },
     "./trajectory-eval": {
-      "types": "./types/agentic-15.d.ts",
+      "types": "./types/trajectory-eval.d.ts",
       "default": "./src/eval/trajectory-dag-gate.js"
     }
   },

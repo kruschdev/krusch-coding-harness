@@ -53,6 +53,12 @@ program
 
     if (options.ephemeral) {
       enableEphemeralMode();
+      try {
+        await query('SELECT 1');
+      } catch (err) {
+        console.error(chalk.red(`\n✗ Failed to initialize ephemeral PostgreSQL (PGlite): ${err.message}\n`));
+        process.exit(1);
+      }
       console.log(chalk.bold.green('✓ Initialized ephemeral in-process PostgreSQL 16 (PGlite)'));
       console.log(chalk.green('✓ All schema migrations applied in-process.'));
       console.log(chalk.gray('  Run a mock task: ./bin/krusch.js run "your task" --mock --ephemeral\n'));
@@ -139,6 +145,13 @@ program
       enableEphemeralMode();
     }
 
+    const rawMaxTurns = String(options.maxTurns ?? '').trim();
+    if (!/^[1-9]\d*$/.test(rawMaxTurns)) {
+      console.error(chalk.red(`\n✗ Invalid --max-turns value "${options.maxTurns}": must be a positive integer.\n`));
+      process.exit(1);
+    }
+    const maxTurns = Number(rawMaxTurns);
+
     console.log(chalk.bold.cyan('\n⚡ KRUSCH CODING HARNESS ⚡'));
     console.log(chalk.gray(`Goal: "${goal}"`));
     console.log(chalk.gray(`Substrate: PostgreSQL (${options.ephemeral ? 'in-process PGlite WASM' : (process.env.DATABASE_URL || 'default').replace(/:[^:@]+@/, ':****@')})`));
@@ -160,12 +173,16 @@ program
       const result = await harness.runTask({
         goal,
         projectPath: process.cwd(),
-        maxTurns: parseInt(options.maxTurns, 10),
+        maxTurns,
         modelOverride: options.model,
         verificationCommand: options.testCmd || null,
       });
 
-      console.log('\n' + chalk.bold.green('✓ Task Execution Finished:'));
+      const isFailureOutcome =
+        result.status === HARNESS_PHASES.ABORTED ||
+        (result.status !== HARNESS_PHASES.COMMITTED && result.status !== HARNESS_PHASES.APPROVAL_GATE);
+
+      console.log('\n' + (isFailureOutcome ? chalk.bold.red('✗ Task Execution Incomplete / Aborted:') : chalk.bold.green('✓ Task Execution Finished:')));
       console.log(`  Task ID:        ${chalk.yellow(result.taskId)}`);
       console.log(`  Final Phase:    ${chalk.cyan(result.status)}`);
       if (result.reason) {
@@ -198,7 +215,7 @@ program
         }
       }
       console.log();
-      process.exit(0);
+      process.exit(isFailureOutcome ? 1 : 0);
     } catch (err) {
       console.error(chalk.red(`\n✗ Harness Execution Error: ${err.message}`));
       process.exit(1);
@@ -466,7 +483,7 @@ program
 // 9. krusch retry
 program
   .command('retry <taskId>')
-  .description('Unstick and retry an aborted or failed task from a designated phase (PLAN, IMPLEMENT, VERIFY)')
+  .description('Unstick and retry a non-terminal task from a designated phase (PLAN, IMPLEMENT, VERIFY)')
   .option('-p, --from <phase>', 'Phase to resume from', 'VERIFY')
   .option('-r, --reason <reason>', 'Rationale for retry', 'Retried by operator')
   .action(async (taskId, options) => {
@@ -477,7 +494,13 @@ program
       console.log(chalk.gray('  Phase revisit counter reset to 0.\n'));
       process.exit(0);
     } catch (err) {
-      console.error(chalk.red(`\n✗ Error retrying task: ${err.message}\n`));
+      if (err?.code === 'TERMINAL_STATE_IMMUTABLE') {
+        console.error(
+          chalk.red(`\n✗ Cannot retry terminal task (ABORTED/COMMITTED are immutable): ${err.message}\n`),
+        );
+      } else {
+        console.error(chalk.red(`\n✗ Error retrying task: ${err.message}\n`));
+      }
       process.exit(1);
     }
   });
@@ -489,7 +512,15 @@ program
   .option('-r, --reason <reason>', 'Rationale for rejection', 'Rejected by operator')
   .action(async (taskId, diffId, options) => {
     try {
-      const parsedDiffId = diffId ? parseInt(diffId, 10) : null;
+      let parsedDiffId = null;
+      if (diffId !== undefined) {
+        const trimmed = String(diffId).trim();
+        if (!/^\d+$/.test(trimmed) || Number(trimmed) <= 0) {
+          console.error(chalk.red(`\n✗ Invalid diffId "${diffId}": must be a positive integer.\n`));
+          process.exit(1);
+        }
+        parsedDiffId = Number(trimmed);
+      }
       const res = await KruschStateManager.rejectStagedDiff(taskId, parsedDiffId, options.reason);
       console.log(chalk.bold.yellow(`\n✓ Marked staged diff(s) as REJECTED for task ${res.taskId}.`));
       if (res.diffId) {
@@ -546,7 +577,13 @@ leaseCommand
         process.exit(0);
       }
 
-      await KruschStateManager.releaseLease(target.task_id, filePath);
+      const released = await KruschStateManager.releaseLease(target.task_id, filePath, target.project_path);
+      if (!released) {
+        console.error(
+          chalk.red(`✗ Failed to release lease on '${filePath}' for task '${target.task_id}' (no matching active lease updated).`),
+        );
+        process.exit(1);
+      }
       console.log(chalk.green(`✓ Successfully released lease on '${filePath}' held by task '${target.task_id}'.`));
       process.exit(0);
     } catch (err) {

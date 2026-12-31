@@ -8,14 +8,15 @@ import { spawn, spawnSync, fork } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-import { KruschStateManager } from '../brain/state-manager.js';
+import { KruschStateManager, canonicalizePaths } from '../brain/state-manager.js';
 import { KruschContextClient } from '../brain/context-client.js';
 import { KruschSymbolIndexer } from '../brain/ast-indexer.js';
 import { KruschStateMachine } from '../workflow/state-machine.js';
 import { KruschCascadeRouter } from '../router/cascade.js';
 import { KruschVerificationContract } from '../verify/contract.js';
 import { generateUnifiedDiff } from '../utils/diff-patch.js';
-import { query } from '../brain/pool.js';
+import { closePool } from '../brain/pool.js';
+import { GeminiAdapter } from '../models/providers/gemini.js';
 import { renderFactoryControlRoomHtml } from './factory-ui.js';
 import { AsyncHitlSlackGate } from '../approvals/hitl-slack-gate.js';
 import { CostKillSwitchMiddleware } from '../router/cost-killswitch.js';
@@ -344,11 +345,21 @@ export async function routePipeline(prompt = '') {
     tier: r.role === 'architecture' || r.role === 'reasoning_deep' ? 'heavy' : 'specialist',
     role: r.role,
     confidence: numericConfidence,
-    recommendedProvider: r.modelId?.includes('claude') ? 'anthropic' : 'gemini',
+    recommendedProvider: inferProviderForModel(r.modelId),
     recommendedModel: r.modelId,
     reason: r.rationale,
     durationMs: Number(durationMs.toFixed(3)),
   };
+}
+
+function inferProviderForModel(modelId = '') {
+  const id = String(modelId || '').toLowerCase();
+  if (id.startsWith('mock/')) return 'mock';
+  if (id.startsWith('ollama/') || (!id.includes('/') && id.includes(':'))) return 'ollama';
+  if (id.startsWith('gemini/') || id.startsWith('gemini-')) return 'gemini';
+  if (id.startsWith('google/gemini-')) return 'gemini';
+  if (id.includes('claude')) return 'anthropic';
+  return 'openrouter';
 }
 
 function semverGte(current, target) {
@@ -536,11 +547,17 @@ export async function runDoctor(options = {}) {
 export function startBridgeServer(options = {}) {
   const port = Number(options.port ?? process.env.BRIDGE_PORT ?? 3778);
   const host = options.host || process.env.BRIDGE_HOST || '127.0.0.1';
+  const urlHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  const shutdownTimeoutMs = Math.max(50, Number(options.shutdownTimeoutMs ?? 5000));
+  const activeBridgeTasks = new Set();
   const hitlGate =
     options.hitlGate ||
     new AsyncHitlSlackGate({
       stateFilePath: options.hitlStateFilePath || null,
-      signingSecret: options.slackSigningSecret ?? process.env.SLACK_SIGNING_SECRET ?? '',
+      signingSecret:
+        options.slackSigningSecret !== undefined
+          ? options.slackSigningSecret
+          : (process.env.SLACK_SIGNING_SECRET ?? ''),
     });
   const costGuard = options.costGuard || new CostKillSwitchMiddleware(options.costOptions || {});
   const browserFallback =
@@ -577,9 +594,20 @@ export function startBridgeServer(options = {}) {
       return;
     }
 
-    const url = new URL(req.url, `http://${host}:${port}`);
+    let url;
+    try {
+      url = new URL(req.url || '/', `http://${urlHost}:${port}`);
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Malformed request URL' }));
+      return;
+    }
+
     const bridgeToken = process.env.KRUSCH_BRIDGE_TOKEN;
-    if (bridgeToken && req.method === 'POST' && url.pathname !== '/api/hitl/slack-webhook') {
+    const isApiRoute = url.pathname.startsWith('/api/');
+    const isPublicApiRoute =
+      url.pathname === '/api/health' || url.pathname === '/api/hitl/slack-webhook';
+    if (bridgeToken && isApiRoute && !isPublicApiRoute) {
       const authHeader = req.headers.authorization || '';
       const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
       const expectedBuf = Buffer.from(bridgeToken, 'utf8');
@@ -658,7 +686,31 @@ export function startBridgeServer(options = {}) {
       }
 
       if (url.pathname === '/api/ast/graph' && req.method === 'GET') {
-        const targetPath = url.searchParams.get('path') || REPO_ROOT;
+        const rawTargetPath = url.searchParams.get('path') || REPO_ROOT;
+        const allowedRoots = (options.allowedAstRoots || [REPO_ROOT, process.cwd()]).map((r) => {
+          const resolved = path.resolve(r);
+          try {
+            return fs.realpathSync(resolved);
+          } catch {
+            return resolved;
+          }
+        });
+        let targetPath = path.resolve(rawTargetPath);
+        if (fs.existsSync(targetPath)) {
+          try {
+            targetPath = fs.realpathSync(targetPath);
+          } catch {
+            // Keep resolved path
+          }
+        }
+        const isAllowed = allowedRoots.some(
+          (root) => targetPath === root || targetPath.startsWith(root + path.sep),
+        );
+        if (!isAllowed) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Forbidden: path traverses outside allowed repository root.' }));
+          return;
+        }
         const symbol = url.searchParams.get('symbol') || 'startBridgeServer';
         const graph = KruschSymbolIndexer.analyzeBlastRadius(targetPath, symbol);
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -698,6 +750,15 @@ export function startBridgeServer(options = {}) {
       if (url.pathname === '/api/state' && req.method === 'GET') {
         const project = url.searchParams.get('project') || 'krusch';
         const raw = url.searchParams.get('raw') === 'true';
+        if (raw && !bridgeToken) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: 'Unauthorized: raw=true requires KRUSCH_BRIDGE_TOKEN to be configured and supplied.',
+            }),
+          );
+          return;
+        }
         const out = await invokeContextTool('krusch_context_retrieve', {
           query: '*',
           project,
@@ -747,13 +808,37 @@ export function startBridgeServer(options = {}) {
         const taskId = `task_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
         const autoApprove = Boolean(body.autoApprove);
         const useMock = Boolean(body.useMock);
+        const targetModel = body.modelOverride || (useMock ? 'mock/deterministic' : 'gemini-4-argon');
 
-        await KruschStateManager.createTask({
-          id: taskId,
-          goal,
-          projectPath,
-          phase: 'INIT',
+        const costCheck = costGuard.evaluatePreTurn({
+          taskId,
+          modelId: targetModel,
+          promptTokens: Number.isFinite(Number(body.estimatedPromptTokens))
+            ? Number(body.estimatedPromptTokens)
+            : 1000,
+          projectedCompletionTokens: Number.isFinite(Number(body.projectedCompletionTokens))
+            ? Number(body.projectedCompletionTokens)
+            : 2048,
+          turnMode: 'write',
         });
+        if (!costCheck.ok) {
+          res.writeHead(402, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: costCheck.summary, costGate: costCheck }));
+          return;
+        }
+
+        const reservationId = costCheck.data?.reservationId ?? null;
+        try {
+          await KruschStateManager.createTask({
+            id: taskId,
+            goal,
+            projectPath,
+            phase: 'INIT',
+          });
+        } catch (createErr) {
+          costGuard.releaseReservation(taskId, reservationId);
+          throw createErr;
+        }
 
         const harness = new KruschStateMachine({
           autoApprove,
@@ -762,7 +847,7 @@ export function startBridgeServer(options = {}) {
           pinnedModel: body.modelOverride || null,
         });
 
-        harness
+        const runPromise = harness
           .runTask({
             taskId,
             goal,
@@ -773,6 +858,13 @@ export function startBridgeServer(options = {}) {
           .catch((err) => {
             console.error(`[krusch:bridge] Background task ${taskId} error:`, err.message);
           });
+
+        const onDone = () => {
+          activeBridgeTasks.delete(runPromise);
+          costGuard.releaseReservation(taskId, reservationId);
+        };
+        activeBridgeTasks.add(runPromise);
+        runPromise.then(onDone, onDone);
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ taskId, status: 'STARTED', phase: 'INIT' }));
@@ -828,19 +920,38 @@ export function startBridgeServer(options = {}) {
 
       if (url.pathname === '/api/harness/apply' && req.method === 'POST') {
         const body = await readBody();
+        if (!body.taskId || typeof body.taskId !== 'string' || body.taskId.trim().length === 0) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Missing taskId parameter' }));
+          return;
+        }
+        let diffIds = null;
+        if (body.diffId !== undefined && body.diffId !== null) {
+          const isPositiveInt =
+            (typeof body.diffId === 'number' && Number.isInteger(body.diffId) && body.diffId > 0) ||
+            (typeof body.diffId === 'string' && /^[1-9]\d*$/.test(body.diffId.trim()));
+          if (!isPositiveInt) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Invalid diffId: must be a positive integer.' }));
+            return;
+          }
+          diffIds = [Number(body.diffId)];
+        }
         const task = await KruschStateManager.getTask(body.taskId);
         if (!task) {
           res.writeHead(404, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: `Task not found: ${body.taskId}` }));
           return;
         }
-        const diffIds = body.diffId ? [Number(body.diffId)] : null;
         const result = await KruschStateManager.applyDiffBatch(
           body.taskId,
           diffIds,
           task.project_path || process.cwd(),
         );
-        await KruschStateManager.updateTask(body.taskId, { phase: 'COMMITTED' });
+        const remainingPending = await KruschStateManager.getPendingDiffs(body.taskId);
+        if (remainingPending.length === 0) {
+          await KruschStateManager.updateTask(body.taskId, { phase: 'COMMITTED' });
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(result));
         return;
@@ -885,12 +996,15 @@ export function startBridgeServer(options = {}) {
 
       if (url.pathname === '/api/hitl/slack-webhook' && req.method === 'POST') {
         const rawBody = await readRawBody();
-        const result = await hitlGate.handleSlackWebhook({
+        const webhookArgs = {
           rawBody,
           headers: req.headers,
-          signingSecret: options.slackSigningSecret ?? process.env.SLACK_SIGNING_SECRET ?? '',
           onResume: options.onHitlResume || null,
-        });
+        };
+        if (options.slackSigningSecret !== undefined) {
+          webhookArgs.signingSecret = options.slackSigningSecret;
+        }
+        const result = await hitlGate.handleSlackWebhook(webhookArgs);
         const status = result.ok
           ? 200
           : result.data?.status === 'UNAUTHORIZED_SIGNATURE'
@@ -951,8 +1065,8 @@ export function startBridgeServer(options = {}) {
   });
 
   server.listen(port, host, () => {
-    console.log(`[Krusch Control Plane] HTTP Bridge listening on http://${host}:${port}`);
-    console.log(`  - Software Factory UI: http://${host}:${port}/ (and /factory)`);
+    console.log(`[Krusch Control Plane] HTTP Bridge listening on http://${urlHost}:${port}`);
+    console.log(`  - Software Factory UI: http://${urlHost}:${port}/ (and /factory)`);
     console.log(
       `  - Context & Router: /api/health, /api/route, /api/centroids, /api/state, /api/memory, /api/nudge, /api/ast/graph`,
     );
@@ -966,13 +1080,42 @@ export function startBridgeServer(options = {}) {
     }
   });
 
+  let shuttingDown = false;
   const cleanup = async () => {
-    server.close();
-    await contextClient.stop();
+    if (shuttingDown) return;
+    shuttingDown = true;
+    process.removeListener('SIGINT', cleanup);
+    process.removeListener('SIGTERM', cleanup);
+    try {
+      server.close();
+    } catch (_) {}
+    if (activeBridgeTasks.size > 0) {
+      let drainTimer = null;
+      try {
+        await Promise.race([
+          Promise.allSettled(Array.from(activeBridgeTasks)),
+          new Promise((resolve) => {
+            drainTimer = setTimeout(resolve, shutdownTimeoutMs);
+          }),
+        ]);
+      } finally {
+        if (drainTimer) clearTimeout(drainTimer);
+      }
+    }
+    try {
+      await contextClient.stop();
+    } catch (_) {}
+    try {
+      await closePool();
+    } catch (_) {}
     process.exit(0);
   };
   process.on('SIGINT', cleanup);
   process.on('SIGTERM', cleanup);
+  server.once('close', () => {
+    process.removeListener('SIGINT', cleanup);
+    process.removeListener('SIGTERM', cleanup);
+  });
 
   return server;
 }
@@ -981,12 +1124,33 @@ export function startBridgeServer(options = {}) {
  * Headless CI Runner (`krusch ci <projectPath> [--patch=<file>] [--goal=<goal>]`)
  */
 const DEFAULT_FORBIDDEN_PATTERNS = [
-  /^\.git\//,
-  /^\.env(?:\..*)?$/,
-  /credentials(?:\.json)?$/i,
-  /id_rsa(?:\..*)?$/i,
-  /secrets?(?:\..*)?$/i,
+  /(?:^|\/)\.git(?:\/|$)/i,
+  /(?:^|\/)\.ssh(?:\/|$)/i,
+  /(?:^|\/)\.env(?:\.[^/]*)?$/i,
+  /(?:^|\/)[^/]*credentials(?:\.json)?$/i,
+  /(?:^|\/)id_rsa(?:\.[^/]*)?$/i,
+  /(?:^|\/)id_ed25519(?:\.[^/]*)?$/i,
+  /(?:^|\/)secrets?(?:\.[^/]*)?$/i,
 ];
+
+function normalizeContractPath(rawPath) {
+  return String(rawPath || '')
+    .replace(/\\/g, '/')
+    .replace(/^\.\/+/, '')
+    .replace(/\/+$/, '');
+}
+
+function isForbiddenCiPath(canonRel) {
+  const segments = canonRel.split('/').filter(Boolean);
+  const basename = segments[segments.length - 1] || '';
+  if (segments.some((seg) => /^\.git$/i.test(seg) || /^\.ssh$/i.test(seg))) {
+    return true;
+  }
+  return (
+    DEFAULT_FORBIDDEN_PATTERNS.some((pat) => pat.test(canonRel)) ||
+    /^(?:\.env(?:\..*)?|id_rsa(?:\..*)?|id_ed25519(?:\..*)?|secrets?(?:\..*)?)$/i.test(basename)
+  );
+}
 
 export async function runHeadlessCi(projectPathArg, options = {}) {
   const projectPath = path.resolve(projectPathArg || process.cwd());
@@ -1007,20 +1171,44 @@ export async function runHeadlessCi(projectPathArg, options = {}) {
     stagedFiles = Array.isArray(rawPatch) ? rawPatch : rawPatch.files || [rawPatch];
   }
 
+  const normalizedForbidden = Array.isArray(contract?.forbiddenPaths)
+    ? contract.forbiddenPaths.map(normalizeContractPath).filter(Boolean)
+    : [];
+  const normalizedWriteRoots = Array.isArray(contract?.allowedWriteRoots)
+    ? contract.allowedWriteRoots.map(normalizeContractPath).filter(Boolean)
+    : [];
+
+  const canonicalEntries = [];
   for (const item of stagedFiles) {
     const rel = item.filePath || item.file_path;
-    if (DEFAULT_FORBIDDEN_PATTERNS.some((pat) => pat.test(rel))) {
-      throw new Error(`SECURITY REFUSAL: Proposed diff touches forbidden path '${rel}'.`);
+    if (typeof rel !== 'string' || rel.trim().length === 0) {
+      throw new Error('INVALID PATCH: Each patch entry must define a non-empty filePath.');
     }
-    if (contract?.forbiddenPaths?.includes(rel)) {
-      throw new Error(`CONTRACT VIOLATION: Proposed diff touches contract forbidden path '${rel}'.`);
+    const canonical = canonicalizePaths(projectPath, rel);
+    const canonRel = canonical.filePath;
+    if (isForbiddenCiPath(canonRel)) {
+      throw new Error(`SECURITY REFUSAL: Proposed diff touches forbidden path '${canonRel}'.`);
     }
-    if (contract?.allowedWriteRoots?.length > 0) {
-      const allowed = contract.allowedWriteRoots.some((r) => rel.startsWith(r));
+    if (
+      normalizedForbidden.some(
+        (forbidden) => canonRel === forbidden || canonRel.startsWith(`${forbidden}/`),
+      )
+    ) {
+      throw new Error(`CONTRACT VIOLATION: Proposed diff touches contract forbidden path '${canonRel}'.`);
+    }
+    if (normalizedWriteRoots.length > 0) {
+      const allowed = normalizedWriteRoots.some(
+        (root) => root === '.' || canonRel === root || canonRel.startsWith(`${root}/`),
+      );
       if (!allowed) {
-        throw new Error(`WRITE ROOT VIOLATION: '${rel}' is outside allowed roots.`);
+        throw new Error(`WRITE ROOT VIOLATION: '${canonRel}' is outside allowed roots.`);
       }
     }
+    canonicalEntries.push({
+      item,
+      canonProjectPath: canonical.projectPath,
+      canonRel,
+    });
   }
 
   const taskId = `ci_task_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
@@ -1028,52 +1216,62 @@ export async function runHeadlessCi(projectPathArg, options = {}) {
     id: taskId,
     goal: options.goal || 'Headless CI Automated Verification',
     projectPath,
-    phase: stagedFiles.length > 0 ? 'IMPLEMENT' : 'APPROVAL_GATE',
+    phase: 'IMPLEMENT',
   });
 
-  const stagedDiffRecords = [];
-  for (const item of stagedFiles) {
-    const rel = item.filePath || item.file_path;
-    const full = path.join(projectPath, rel);
-    const orig = fs.existsSync(full) ? fs.readFileSync(full, 'utf-8') : '';
-    const staged = item.stagedContent !== undefined ? item.stagedContent : item.content;
-    const record = await KruschStateManager.stageDiff(taskId, {
+  try {
+    const stagedDiffRecords = [];
+    for (const entry of canonicalEntries) {
+      const { item, canonProjectPath, canonRel } = entry;
+      const full = path.join(canonProjectPath, canonRel);
+      const orig = fs.existsSync(full) ? fs.readFileSync(full, 'utf-8') : null;
+      const staged = item.stagedContent !== undefined ? item.stagedContent : item.content;
+      const record = await KruschStateManager.stageDiff(taskId, {
+        projectPath: canonProjectPath,
+        filePath: canonRel,
+        originalContent: orig,
+        stagedContent: staged,
+        diffPatch: item.diffPatch || generateUnifiedDiff(canonRel, orig ?? '', staged),
+      });
+      stagedDiffRecords.push(record);
+      console.log(`  ✓ Staged '${canonRel}' (Diff ID #${record.id})`);
+    }
+
+    await KruschStateManager.updateTask(taskId, { phase: 'VERIFY' });
+    const verifResult = await KruschVerificationContract.runInStagedTree(
       projectPath,
-      filePath: rel,
-      originalContent: orig,
-      stagedContent: staged,
-      diffPatch: item.diffPatch || generateUnifiedDiff(rel, orig, staged),
+      stagedDiffRecords,
+      { command: contract?.command },
+    );
+
+    await KruschStateManager.recordVerificationRun(taskId, {
+      command: verifResult.command,
+      passed: verifResult.passed,
+      exitCode: verifResult.exitCode,
+      stdout: verifResult.stdout,
+      stderr: verifResult.stderr,
+      durationMs: verifResult.durationMs || 0,
     });
-    stagedDiffRecords.push(record);
-    console.log(`  ✓ Staged '${rel}' (Diff ID #${record.id})`);
+
+    if (!verifResult.passed) {
+      throw new Error(`Verification failed (exit code ${verifResult.exitCode}). Working tree untouched.`);
+    }
+
+    await KruschStateManager.updateTask(taskId, { phase: 'APPROVAL_GATE' });
+    const applyRes = await KruschStateManager.applyDiffBatch(taskId, null, projectPath);
+    await KruschStateManager.updateTask(taskId, { phase: 'COMMITTED' });
+    console.log(`  ✓ 2PC Apply Journal #${applyRes.journalId}: Committed ${applyRes.appliedCount} file(s).`);
+    return { taskId, journalId: applyRes.journalId, appliedCount: applyRes.appliedCount };
+  } catch (err) {
+    try {
+      await KruschStateManager.abortTask(taskId, err?.message || 'Headless CI failure');
+    } catch (_) {
+      try {
+        await KruschStateManager.rejectStagedDiff(taskId, null, err?.message || 'Headless CI failure');
+      } catch (_) {}
+    }
+    throw err;
   }
-
-  await KruschStateManager.updateTask(taskId, { phase: 'VERIFY' });
-  const verifResult = await KruschVerificationContract.runInStagedTree(
-    projectPath,
-    stagedDiffRecords,
-    { command: contract?.command },
-  );
-
-  await KruschStateManager.recordVerificationRun(taskId, {
-    command: verifResult.command,
-    passed: verifResult.passed,
-    exitCode: verifResult.exitCode,
-    stdout: verifResult.stdout,
-    stderr: verifResult.stderr,
-    durationMs: verifResult.durationMs || 0,
-  });
-
-  if (!verifResult.passed) {
-    await KruschStateManager.updateTask(taskId, { phase: 'ABORTED' });
-    throw new Error(`Verification failed (exit code ${verifResult.exitCode}). Working tree untouched.`);
-  }
-
-  await KruschStateManager.updateTask(taskId, { phase: 'APPROVAL_GATE' });
-  const applyRes = await KruschStateManager.applyDiffBatch(taskId, null, projectPath);
-  await KruschStateManager.updateTask(taskId, { phase: 'COMMITTED' });
-  console.log(`  ✓ 2PC Apply Journal #${applyRes.journalId}: Committed ${applyRes.appliedCount} file(s).`);
-  return { taskId, journalId: applyRes.journalId, appliedCount: applyRes.appliedCount };
 }
 
 /**
@@ -1114,33 +1312,56 @@ export async function runVerifyModels() {
     redactSecrets(compiledMemoryState),
   ].join('\n\n');
 
-  const anthropicPayload = {
-    model: 'claude-3-7-sonnet',
-    system: injectedPrefix,
-    messages: [{ role: 'user', content: goal }],
+  const sharedMessages = [
+    { role: 'system', content: injectedPrefix },
+    { role: 'user', content: goal },
+  ];
+
+  // Independently serialize through the actual provider payload helpers/shapes
+  const geminiPayload = GeminiAdapter.buildPayload({
+    modelId: 'gemini-4-argon',
+    messages: sharedMessages,
+  });
+  const geminiSystemText = (geminiPayload.systemInstruction?.parts || [])
+    .map((p) => p.text)
+    .join('');
+
+  const openRouterPayload = {
+    model: 'anthropic/claude-3-7-sonnet',
+    messages: sharedMessages.map((m) => ({
+      role: m.role,
+      content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? ''),
+    })),
   };
-  const openAiPayload = {
-    model: 'gemini-4-argon',
-    messages: [
-      { role: 'system', content: injectedPrefix },
-      { role: 'user', content: goal },
-    ],
+  const openRouterSystemText =
+    openRouterPayload.messages.find((m) => m.role === 'system')?.content || '';
+
+  const ollamaPayload = {
+    model: 'qwen3-coder-30b-moe:latest',
+    messages: sharedMessages.map((m) => ({
+      role: m.role,
+      content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? ''),
+    })),
+    stream: false,
   };
+  const ollamaSystemText =
+    ollamaPayload.messages.find((m) => m.role === 'system')?.content || '';
 
-  const shaClaude = crypto.createHash('sha256').update(anthropicPayload.system).digest('hex');
-  const shaOpenAI = crypto
-    .createHash('sha256')
-    .update(openAiPayload.messages.find((m) => m.role === 'system').content)
-    .digest('hex');
+  const shaGemini = crypto.createHash('sha256').update(geminiSystemText).digest('hex');
+  const shaOpenRouter = crypto.createHash('sha256').update(openRouterSystemText).digest('hex');
+  const shaOllama = crypto.createHash('sha256').update(ollamaSystemText).digest('hex');
 
-  console.log(`  ✓ Provider A (Anthropic Claude) Prefix SHA-256: ${shaClaude.slice(0, 16)}...`);
-  console.log(`  ✓ Provider B (Gemini / Ollama)  Prefix SHA-256: ${shaOpenAI.slice(0, 16)}...`);
+  console.log(`  ✓ Provider A (GeminiAdapter.buildPayload) Prefix SHA-256: ${shaGemini.slice(0, 16)}...`);
+  console.log(`  ✓ Provider B (OpenRouter / Claude)        Prefix SHA-256: ${shaOpenRouter.slice(0, 16)}...`);
+  console.log(`  ✓ Provider C (Ollama)                     Prefix SHA-256: ${shaOllama.slice(0, 16)}...`);
 
-  if (shaClaude !== shaOpenAI) {
-    throw new Error(`Prefix SHA-256 mismatch: ${shaClaude} !== ${shaOpenAI}`);
+  if (shaGemini !== shaOpenRouter || shaGemini !== shaOllama) {
+    throw new Error(
+      `Prefix SHA-256 mismatch: gemini=${shaGemini} openrouter=${shaOpenRouter} ollama=${shaOllama}`,
+    );
   }
   console.log('  ✅ 100% byte-for-byte prefix parity verified across providers.\n');
-  return { sha256: shaClaude, length: injectedPrefix.length };
+  return { sha256: shaGemini, length: geminiSystemText.length };
 }
 
 /**

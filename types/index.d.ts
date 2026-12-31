@@ -1,7 +1,10 @@
 /**
- * Type declarations for krusch-coding-harness (v0.1.0) — Krusch Coding Harness.
+ * Type declarations for krusch-coding-harness (v0.2.2) — Krusch Coding Harness.
  * Postgres-backed coding harness that stages diffs, runs tests, and only then writes the working tree.
  */
+
+import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import type http from 'node:http';
 
 export interface TaskRecord {
   id: string;
@@ -121,9 +124,6 @@ export interface TaskSymbolRecord {
   created_at: string;
 }
 
-export function cleanOrphanedTempFiles(fullPath: string, fsOps?: any, options?: { throwOnIoError?: boolean }): void;
-export function fsyncDirectory(dirPath: string, fsOps?: any): void;
-export function atomicWriteFile(targetPath: string, content: string | Buffer | Uint8Array, fsOps?: any): void;
 export function canonicalizePaths(projectPath: string, filePath: string): { projectPath: string; filePath: string };
 
 export class KruschFSM {
@@ -297,11 +297,21 @@ export interface RouteResult {
   rationale: string;
 }
 
+export const DEFAULT_SPECIALISTS: Record<string, string>;
+
 export class KruschCascadeRouter {
   specialists: Record<string, string>;
   escalationPolicy: Record<string, any>;
   constructor(options?: { customModels?: Record<string, string>; escalationPolicy?: Record<string, any> });
   route(prompt: string, context?: Record<string, any>): RouteResult;
+}
+
+export class ModelRegistry {
+  options: Record<string, any>;
+  adapters: Map<string, any>;
+  mockAdapter: any;
+  constructor(options?: Record<string, any>);
+  getAdapter(modelId?: string): any;
 }
 
 export class KruschTools {
@@ -424,13 +434,6 @@ export const RSI_MODULES: {
   OBSERVATION_MGMT: string;
   CONTEXT_MGMT: string;
   TASK_COMPLETION: string;
-};
-
-export const RSI_ACTION_TYPES: {
-  REFETCH_SYMBOLS: string;
-  SWITCH_TOOL_NORMALIZER: string;
-  FORMAT_ASSERTION_DIFF: string;
-  ESCALATE_TIER_OR_ABORT: string;
 };
 
 export class KruschFailureClassifier {
@@ -571,30 +574,11 @@ export class KruschVerificationContract {
   static copyTree(src: string, dest: string, options?: any): void;
 }
 
-export function classifyPrompt(prompt: string): {
-  isFastPath: boolean;
-  role?: string;
-  ruleId?: string;
-  confidence?: string;
-};
-
-export class DefaultKruschRouter {
-  specialists: Record<string, string>;
-  escalationPolicy: Record<string, any>;
-  constructor(options?: any);
-  route(prompt: string, context?: any): {
-    modelId: string;
-    stage: string;
-    confidence: string;
-    role: string;
-    ruleId: string | null;
-    latencyMs: number;
-    costEstimate: string;
-    rationale: string;
-  };
-}
-
-export function startMcpServer(): Promise<void>;
+export function startMcpServer(options?: {
+  shutdownTimeoutMs?: number;
+  maxActiveTasks?: number;
+  transport?: any;
+}): Promise<Server>;
 
 export interface SandboxExecutionResult {
   command: string;
@@ -642,22 +626,39 @@ export class KruschSandbox {
 }
 
 export class KruschTelemetry {
-  static buildTrace(taskId: string): Promise<{
+  static calculateTokenCost(
+    modelId: string,
+    promptTokens?: number,
+    completionTokens?: number,
+    cachedPromptTokens?: number
+  ): number;
+  static buildTrace(task: (TaskRecord & { applyJournals?: any[] }) | null | undefined): {
     traceId: string;
-    task: any;
-    spans: Array<{
-      name: string;
-      phase?: string;
-      durationMs: number;
-      attributes: Record<string, any>;
-    }>;
+    taskId: string;
+    goal: string;
+    phase: HarnessPhase;
     costLedger: {
       totalTokens: number;
+      promptTokens: number;
+      completionTokens: number;
       estimatedCostUsd: number;
-      l1CpuFastPaths: number;
-      modelBreakdown: Record<string, any>;
+      totalLatencyMs: number;
+      l1FastPathInterceptions: number;
+      estimatedL1SavingsUsd: number;
     };
-  }>;
+    spansCount: number;
+    spans: Array<{
+      traceId: string;
+      spanId: string;
+      parentSpanId: string | null;
+      name: string;
+      kind: string;
+      startTime: string;
+      durationMs?: number;
+      attributes: Record<string, any>;
+    }>;
+    exportedAt: string;
+  } | null;
 }
 
 export function generateUnifiedDiff(filePath: string, originalContent: string | null, newContent: string): string;
@@ -682,7 +683,22 @@ export function routePipeline(prompt: string): Promise<{
   durationMs: number;
 }>;
 export function runDoctor(options?: { sibling?: string }): Promise<boolean>;
-export function startBridgeServer(options?: { port?: number; host?: string }): any;
+export function startBridgeServer(options?: {
+  port?: number;
+  host?: string;
+  hitlGate?: any;
+  hitlStateFilePath?: string | null;
+  slackSigningSecret?: string;
+  onHitlResume?: ((gate: Record<string, any>) => Promise<any> | any) | null;
+  costGuard?: any;
+  costOptions?: Record<string, any>;
+  browserFallback?: any;
+  fallbackOptions?: Record<string, any>;
+  maxBodyBytes?: number;
+  recoverOnStartup?: boolean;
+  allowedAstRoots?: string[];
+  shutdownTimeoutMs?: number;
+}): http.Server;
 export function runHeadlessCi(
   projectPath?: string,
   options?: { patch?: string; goal?: string }

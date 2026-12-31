@@ -43,7 +43,8 @@ export class KruschApprovalPolicy {
 
     // 4. Shell commands
     if (toolName === 'run_command') {
-      const cmd = (args.command || '').toLowerCase();
+      const rawCmd = String(args.command || '');
+      const cmd = rawCmd.toLowerCase();
       const dangerousPatterns = ['rm -rf', 'drop table', 'truncate', 'git reset --hard', 'kill -9', 'shutdown'];
       for (const pattern of dangerousPatterns) {
         if (cmd.includes(pattern)) {
@@ -51,8 +52,14 @@ export class KruschApprovalPolicy {
         }
       }
 
-      // Safe test/lint commands can be auto-approved
-      if (cmd.startsWith('npm test') || cmd.startsWith('vitest') || cmd.startsWith('node --test')) {
+      // Safe test/lint commands can be auto-approved only without shell control,
+      // substitution, or redirection operators.
+      const hasShellControlOperator = /(?:&&|\|\||[;|&<>`\r\n]|\$\()/.test(rawCmd);
+      const trimmedCmd = cmd.trim();
+      if (
+        !hasShellControlOperator &&
+        (trimmedCmd.startsWith('npm test') || trimmedCmd.startsWith('vitest') || trimmedCmd.startsWith('node --test'))
+      ) {
         return { status: 'AUTO_APPROVED', reason: 'Safe verification command.' };
       }
 
@@ -60,7 +67,12 @@ export class KruschApprovalPolicy {
         return { status: 'AUTO_APPROVED', reason: 'Auto-approve policy active.' };
       }
 
-      return { status: 'REQUIRE_APPROVAL', reason: `Shell command execution: "${args.command}".` };
+      return {
+        status: 'REQUIRE_APPROVAL',
+        reason: hasShellControlOperator
+          ? `Shell command contains control, substitution, or redirection operators: "${rawCmd}".`
+          : `Shell command execution: "${args.command}".`
+      };
     }
 
     return { status: 'REQUIRE_APPROVAL', reason: `Unrecognized tool action: ${toolName}.` };

@@ -39,6 +39,9 @@ function deepFreeze(value) {
     return Object.freeze(value);
   }
   if (value instanceof RegExp) {
+    if (/[gy]/.test(value.flags)) {
+      return Object.freeze(new RegExp(value.source, value.flags.replace(/[gy]/g, '')));
+    }
     return Object.freeze(value);
   }
   for (const key of Object.keys(value)) {
@@ -200,6 +203,16 @@ function splitShellSubcommands(normalizedCmd) {
     .filter(Boolean);
 }
 
+function testRegexStateless(regex, input) {
+  const safeFlags = regex.flags.replace(/[gy]/g, '');
+  return new RegExp(regex.source, safeFlags).test(input);
+}
+
+const SUDO_VALUE_FLAGS = new Set([
+  '-u', '-g', '-C', '-h', '-p', '-t', '-U',
+  '--user', '--group', '--close-from', '--host', '--prompt', '--type', '--other-user'
+]);
+
 /**
  * Check if a normalized command contains a catastrophic root, user-home, or system `rm` or `find / -delete`.
  * Preserves safe workspace cleanups (`rm -rf ./dist`, `rm -rf build`, `rm -rf /tmp/test-*`)
@@ -216,7 +229,7 @@ function matchesRootOrHomeWipe(normalizedInput) {
   }
 
   const catastrophicTargets =
-    /^(?:\/|\/\*+|\/\.\*|\.\.(?:\/\.\.)*\/?\*?|~|~\/\*?|~\/|\$HOME(?:\/\*?|\/)?|\$\{HOME\}(?:\/\*?|\/)?|\/(?:bin|boot|dev|etc|lib|lib64|proc|root|sbin|sys|usr|var)\/?\*?)$/;
+    /^(?:\/|\/\*+|\/\.\*|\.\.(?:\/\.\.)*\/?\*?|~|~\/\*?|~\/|\$HOME(?:\/\*?|\/)?|\$\{HOME\}(?:\/\*?|\/)?|\/(?:bin|boot|dev|etc|home|lib|lib64|proc|root|sbin|sys|usr|var)\/?\*?)$/;
 
   for (const segment of splitShellSubcommands(normalizedInput)) {
     const rawTokens = segment.match(/(?:"[^"]*"|'[^']*'|\S)+/g);
@@ -230,9 +243,14 @@ function matchesRootOrHomeWipe(normalizedInput) {
         continue;
       }
       if (tok === 'sudo' || tok === 'env' || tok === 'command' || tok === 'nohup') {
+        const isSudo = tok === 'sudo';
         idx++;
         while (idx < rawTokens.length && rawTokens[idx].startsWith('-')) {
+          const flag = rawTokens[idx];
           idx++;
+          if (isSudo && SUDO_VALUE_FLAGS.has(flag) && idx < rawTokens.length) {
+            idx++;
+          }
         }
         continue;
       }
@@ -270,7 +288,8 @@ function matchesRootOrHomeWipe(normalizedInput) {
     if (!hasRecursive) continue;
 
     for (const target of targets) {
-      if (catastrophicTargets.test(target)) {
+      const collapsedTarget = target.replace(/\/{2,}/g, '/');
+      if (catastrophicTargets.test(collapsedTarget)) {
         return true;
       }
     }
@@ -503,7 +522,7 @@ function matchesProtectedPathMutation(
     // 2. Check file-mutating shell subcommands across all argument positions (immune to trailing flags)
     for (const segment of splitShellSubcommands(normalizedInput)) {
       const isMutatingCmd =
-        /(?:^|\s)(?:sudo\s+)?(?:\/(?:usr\/)?s?bin\/)?(?:tee|cp|mv|install|chmod|chown|ln|touch|truncate|dd)\b/.test(
+        /(?:^|\s)(?:sudo\s+)?(?:\/(?:usr\/)?s?bin\/)?(?:tee|cp|mv|install|chmod|chown|ln|touch|truncate|dd|rm|unlink|shred)\b/.test(
           segment
         ) || /(?:^|\s)(?:sudo\s+)?sed\b[^\n;|&]*\s-i\b/.test(segment);
 
@@ -709,7 +728,7 @@ function evaluateRuleExample(rule, example) {
     return Boolean(rule.test(normalizedInput, rawArgs, defaultTool));
   }
   if (rule.pattern instanceof RegExp) {
-    return rule.pattern.test(normalizedInput);
+    return testRegexStateless(rule.pattern, normalizedInput);
   }
   throw new Error(
     `POLICY_RULE_SELFTEST_FAILED: Rule "${rule.id}" must provide a test() function or pattern RegExp.`
@@ -874,7 +893,7 @@ export function createKruschPolicyFloor(options = {}) {
         typeof rule.test === 'function'
           ? Boolean(rule.test(normalizedInput, safeArgs, safeTool))
           : rule.pattern instanceof RegExp
-            ? rule.pattern.test(normalizedInput)
+            ? testRegexStateless(rule.pattern, normalizedInput)
             : false;
 
       if (matched) {

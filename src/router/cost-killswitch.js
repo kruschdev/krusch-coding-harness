@@ -29,18 +29,42 @@ export const LOCAL_ZERO_COST_MODELS = Object.freeze([
   'mock/deterministic'
 ]);
 
+/** Lowercased lookup set for sovereign zero-cost models. */
+const LOCAL_ZERO_COST_MODELS_LOWER = new Set(LOCAL_ZERO_COST_MODELS.map((m) => m.toLowerCase()));
+
 /**
- * Explicit per-million-token pricing for high-cost frontier models not listed in KruschTelemetry,
- * preventing underestimated fallback defaults on premium frontier IDs.
+ * Explicit per-million-token pricing for high-cost frontier models and bare model-ID aliases,
+ * preventing underestimated fallback defaults on premium or unprefixed model IDs.
  */
 const FRONTIER_PRICING_OVERRIDES = Object.freeze({
   'openai/gpt-5': { prompt: 10.0, completion: 30.0, cachedPrompt: 1.0 },
   'gpt-5': { prompt: 10.0, completion: 30.0, cachedPrompt: 1.0 },
   'openai/gpt-4.5-preview': { prompt: 75.0, completion: 150.0, cachedPrompt: 37.5 },
+  'gpt-4.5-preview': { prompt: 75.0, completion: 150.0, cachedPrompt: 37.5 },
   'openai/o1': { prompt: 15.0, completion: 60.0, cachedPrompt: 7.5 },
+  'o1': { prompt: 15.0, completion: 60.0, cachedPrompt: 7.5 },
   'openai/o3': { prompt: 10.0, completion: 40.0, cachedPrompt: 2.5 },
+  'o3': { prompt: 10.0, completion: 40.0, cachedPrompt: 2.5 },
   'anthropic/claude-opus-4': { prompt: 15.0, completion: 75.0, cachedPrompt: 1.5 },
-  'claude-opus-4': { prompt: 15.0, completion: 75.0, cachedPrompt: 1.5 }
+  'claude-opus-4': { prompt: 15.0, completion: 75.0, cachedPrompt: 1.5 },
+  'anthropic/claude-3-7-sonnet': { prompt: 3.0, completion: 15.0 },
+  'claude-3-7-sonnet': { prompt: 3.0, completion: 15.0 },
+  'anthropic/claude-3-5-sonnet': { prompt: 3.0, completion: 15.0 },
+  'claude-3-5-sonnet': { prompt: 3.0, completion: 15.0 },
+  'gemini-4-argon': { prompt: 1.8, completion: 10.8, cachedPrompt: 0.09 },
+  'google/gemini-4-argon': { prompt: 1.8, completion: 10.8, cachedPrompt: 0.09 },
+  'gemini-3.1-flash-lite': { prompt: 0.25, completion: 1.5 },
+  'google/gemini-3.1-flash-lite': { prompt: 0.25, completion: 1.5 },
+  'gemini-3-flash-preview': { prompt: 0.3, completion: 1.2 },
+  'google/gemini-3-flash-preview': { prompt: 0.3, completion: 1.2 },
+  'gemini-2.5-flash': { prompt: 0.075, completion: 0.3 },
+  'google/gemini-2.5-flash': { prompt: 0.075, completion: 0.3 },
+  'deepseek-r1': { prompt: 0.55, completion: 2.19 },
+  'deepseek/deepseek-r1': { prompt: 0.55, completion: 2.19 },
+  'llama-3.3-70b-instruct': { prompt: 0.12, completion: 0.3 },
+  'meta-llama/llama-3.3-70b-instruct': { prompt: 0.12, completion: 0.3 },
+  'qwen-2.5-coder-32b-instruct': { prompt: 0.07, completion: 0.16 },
+  'qwen/qwen-2.5-coder-32b-instruct': { prompt: 0.07, completion: 0.16 }
 });
 
 /**
@@ -100,11 +124,38 @@ export class CostKillSwitchMiddleware {
         taskId: key,
         loopDepth: 0,
         spentUsd: 0,
+        reservedUsd: 0,
+        nextReservationSeq: 1,
+        pendingReservations: [],
         history: []
       };
       this.ledgers.set(key, ledger);
     }
     return ledger;
+  }
+
+  /**
+   * Release a pending cost reservation (or the oldest matching reservation if `reservationId` is omitted).
+   */
+  releaseReservation(taskId = 'default', reservationId = null) {
+    const ledger = this._ensureLedger(taskId);
+    if (ledger.pendingReservations.length === 0) {
+      return { released: false, releasedUsd: 0, reservedUsd: ledger.reservedUsd };
+    }
+    let idx = -1;
+    if (reservationId !== null && reservationId !== undefined) {
+      idx = ledger.pendingReservations.findIndex((r) => r.id === reservationId);
+    } else {
+      idx = 0;
+    }
+    if (idx === -1) {
+      return { released: false, releasedUsd: 0, reservedUsd: ledger.reservedUsd };
+    }
+    const [removed] = ledger.pendingReservations.splice(idx, 1);
+    ledger.reservedUsd = Number(
+      ledger.pendingReservations.reduce((sum, r) => sum + r.amountUsd, 0).toFixed(6)
+    );
+    return { released: true, releasedUsd: removed.amountUsd, reservedUsd: ledger.reservedUsd };
   }
 
   /**
@@ -121,7 +172,7 @@ export class CostKillSwitchMiddleware {
     const normalized = modelId.trim();
     const lowered = normalized.toLowerCase();
     if (
-      LOCAL_ZERO_COST_MODELS.includes(normalized) ||
+      LOCAL_ZERO_COST_MODELS_LOWER.has(lowered) ||
       lowered.startsWith('ollama/') ||
       lowered.startsWith('local/') ||
       lowered.startsWith('inkling')
@@ -133,7 +184,7 @@ export class CostKillSwitchMiddleware {
     const safeCompletion = Math.max(0, Number(completionTokens) || 0);
     const safeCached = Math.max(0, Math.min(safePrompt, Number(cachedPromptTokens) || 0));
 
-    const overrideRate = FRONTIER_PRICING_OVERRIDES[normalized];
+    const overrideRate = FRONTIER_PRICING_OVERRIDES[lowered];
     if (overrideRate) {
       const uncachedPrompt = Math.max(0, safePrompt - safeCached);
       const cachedRate =
@@ -147,7 +198,7 @@ export class CostKillSwitchMiddleware {
       return Number((promptCost + completionCost).toFixed(6));
     }
 
-    return KruschTelemetry.calculateTokenCost(normalized, safePrompt, safeCompletion, safeCached);
+    return KruschTelemetry.calculateTokenCost(lowered, safePrompt, safeCompletion, safeCached);
   }
 
   /**
@@ -175,6 +226,8 @@ export class CostKillSwitchMiddleware {
     const ledger = this._ensureLedger(taskId);
     const nextDepth = ledger.loopDepth + 1;
     const spentUsd = Number(ledger.spentUsd.toFixed(6));
+    const reservedUsd = Number(ledger.reservedUsd.toFixed(6));
+    const committedUsd = Number((spentUsd + reservedUsd).toFixed(6));
     const normalizedTurnMode =
       String(turnMode || 'write').trim().toLowerCase() === 'read_only' ? 'read_only' : 'write';
     const maxFallbackCtx = Math.max(
@@ -234,7 +287,7 @@ export class CostKillSwitchMiddleware {
       projectedCompletionTokens,
       cachedPromptTokens
     );
-    const candidateTotalUsd = Number((spentUsd + projectedTurnUsd).toFixed(6));
+    const candidateTotalUsd = Number((committedUsd + projectedTurnUsd).toFixed(6));
     const softThresholdUsd = Number((this.hardLimitUsd * this.softFallbackRatio).toFixed(6));
 
     if (
@@ -319,7 +372,16 @@ export class CostKillSwitchMiddleware {
         projectedCompletionTokens,
         cachedPromptTokens
       );
-      const projectedTotalUsd = Number((spentUsd + fallbackTurnCostUsd).toFixed(6));
+      const reservationId = `res_${ledger.nextReservationSeq++}`;
+      ledger.pendingReservations.push({
+        id: reservationId,
+        modelId: this.fallbackModel,
+        amountUsd: fallbackTurnCostUsd
+      });
+      ledger.reservedUsd = Number(
+        ledger.pendingReservations.reduce((sum, r) => sum + r.amountUsd, 0).toFixed(6)
+      );
+      const projectedTotalUsd = Number((committedUsd + fallbackTurnCostUsd).toFixed(6));
       const reason =
         candidateTotalUsd > this.hardLimitUsd
           ? `Projected total $${candidateTotalUsd.toFixed(6)} exceeds hard limit $${this.hardLimitUsd.toFixed(2)} on read-only turn; rerouting to sovereign $0.00 fallback ${this.fallbackModel}.`
@@ -332,6 +394,7 @@ export class CostKillSwitchMiddleware {
         data: {
           allowed: true,
           status: 'FALLBACK_MODEL',
+          reservationId,
           effectiveModel: this.fallbackModel,
           originalModel: modelId,
           turnMode: normalizedTurnMode,
@@ -339,6 +402,7 @@ export class CostKillSwitchMiddleware {
           fallbackMaxContextTokens: maxFallbackCtx,
           loopDepth: nextDepth,
           spentUsd,
+          reservedUsd: ledger.reservedUsd,
           projectedTurnUsd,
           projectedTotalUsd,
           hardLimitUsd: this.hardLimitUsd,
@@ -348,6 +412,15 @@ export class CostKillSwitchMiddleware {
     }
 
     ledger.loopDepth = nextDepth;
+    const reservationId = `res_${ledger.nextReservationSeq++}`;
+    ledger.pendingReservations.push({
+      id: reservationId,
+      modelId,
+      amountUsd: projectedTurnUsd
+    });
+    ledger.reservedUsd = Number(
+      ledger.pendingReservations.reduce((sum, r) => sum + r.amountUsd, 0).toFixed(6)
+    );
     return {
       ok: true,
       tool: 'krusch_cost_killswitch',
@@ -355,11 +428,13 @@ export class CostKillSwitchMiddleware {
       data: {
         allowed: true,
         status: 'PROCEED',
+        reservationId,
         effectiveModel: modelId,
         originalModel: modelId,
         turnMode: normalizedTurnMode,
         loopDepth: nextDepth,
         spentUsd,
+        reservedUsd: ledger.reservedUsd,
         projectedTurnUsd,
         projectedTotalUsd: candidateTotalUsd,
         hardLimitUsd: this.hardLimitUsd,
@@ -369,7 +444,7 @@ export class CostKillSwitchMiddleware {
   }
 
   /**
-   * Record actual post-turn token usage and update cumulative task spend.
+   * Record actual post-turn token usage, reconcile any matching reservation, and update cumulative task spend.
    *
    * @param {object} [params={}] - Completed turn usage
    * @returns {{ ok: boolean, tool: string, summary: string, data: object }}
@@ -379,9 +454,30 @@ export class CostKillSwitchMiddleware {
     modelId,
     promptTokens = 0,
     completionTokens = 0,
-    cachedPromptTokens = 0
+    cachedPromptTokens = 0,
+    reservationId = null
   } = {}) {
     const ledger = this._ensureLedger(taskId);
+    if (ledger.pendingReservations.length > 0) {
+      let idx = -1;
+      if (reservationId !== null && reservationId !== undefined) {
+        idx = ledger.pendingReservations.findIndex((r) => r.id === reservationId);
+      } else if (modelId) {
+        const lowerModel = String(modelId).trim().toLowerCase();
+        idx = ledger.pendingReservations.findIndex(
+          (r) => String(r.modelId || '').trim().toLowerCase() === lowerModel
+        );
+      }
+      if (idx === -1 && reservationId === null) {
+        idx = 0;
+      }
+      if (idx !== -1) {
+        ledger.pendingReservations.splice(idx, 1);
+        ledger.reservedUsd = Number(
+          ledger.pendingReservations.reduce((sum, r) => sum + r.amountUsd, 0).toFixed(6)
+        );
+      }
+    }
     const turnCostUsd = this.calculateTurnCostUsd(
       modelId,
       promptTokens,
@@ -389,7 +485,7 @@ export class CostKillSwitchMiddleware {
       cachedPromptTokens
     );
     ledger.spentUsd = Number((ledger.spentUsd + turnCostUsd).toFixed(6));
-    const remainingUsd = Number(Math.max(0, this.hardLimitUsd - ledger.spentUsd).toFixed(6));
+    const remainingUsd = Number(Math.max(0, this.hardLimitUsd - ledger.spentUsd - ledger.reservedUsd).toFixed(6));
     const tripped = ledger.spentUsd >= this.hardLimitUsd;
 
     ledger.history.push({
@@ -410,6 +506,7 @@ export class CostKillSwitchMiddleware {
         taskId: ledger.taskId,
         turnCostUsd,
         spentUsd: ledger.spentUsd,
+        reservedUsd: ledger.reservedUsd,
         remainingUsd,
         tripped
       }
@@ -424,7 +521,7 @@ export class CostKillSwitchMiddleware {
    */
   getLedger(taskId = 'default') {
     const ledger = this._ensureLedger(taskId);
-    const remainingUsd = Number(Math.max(0, this.hardLimitUsd - ledger.spentUsd).toFixed(6));
+    const remainingUsd = Number(Math.max(0, this.hardLimitUsd - ledger.spentUsd - ledger.reservedUsd).toFixed(6));
     return {
       ok: true,
       tool: 'krusch_cost_ledger',
@@ -433,6 +530,7 @@ export class CostKillSwitchMiddleware {
         taskId: ledger.taskId,
         loopDepth: ledger.loopDepth,
         spentUsd: ledger.spentUsd,
+        reservedUsd: ledger.reservedUsd,
         remainingUsd,
         hardLimitUsd: this.hardLimitUsd,
         tripped: ledger.spentUsd >= this.hardLimitUsd,

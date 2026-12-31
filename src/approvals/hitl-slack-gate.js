@@ -347,9 +347,76 @@ export class AsyncHitlSlackGate {
     this.signingSecret = typeof signingSecret === 'string' ? signingSecret : '';
     this.defaultTtlMs = defaultTtlMs;
     this.gates = new Map();
+    this._inFlightResumes = new Set();
 
     if (this.stateFilePath) {
       this._loadFromDisk();
+    }
+  }
+
+  /**
+   * Execute `fn` under an exclusive cross-instance lockfile when `stateFilePath` is configured,
+   * reloading the latest journal snapshot from disk before running `fn`.
+   */
+  _withStateLock(fn) {
+    if (!this.stateFilePath) {
+      return fn();
+    }
+    const dir = path.dirname(this.stateFilePath);
+    fs.mkdirSync(dir, { recursive: true });
+    const lockPath = `${this.stateFilePath}.lock`;
+    const deadline = Date.now() + 5000;
+    const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+    let fd = null;
+
+    while (fd === null) {
+      try {
+        fd = fs.openSync(lockPath, 'wx');
+        fs.writeFileSync(fd, `${process.pid}:${Date.now()}\n`, 'utf8');
+      } catch (err) {
+        if (err && err.code === 'EEXIST') {
+          try {
+            const stat = fs.statSync(lockPath);
+            if (Date.now() - stat.mtimeMs > 10_000) {
+              const lockContent = fs.readFileSync(lockPath, 'utf8');
+              const ownerPid = Number(lockContent.split(':')[0]);
+              let ownerAlive = false;
+              if (Number.isInteger(ownerPid) && ownerPid > 0) {
+                try {
+                  process.kill(ownerPid, 0);
+                  ownerAlive = true;
+                } catch (killErr) {
+                  ownerAlive = killErr?.code === 'EPERM';
+                }
+              }
+              if (!ownerAlive) {
+                fs.unlinkSync(lockPath);
+                continue;
+              }
+            }
+          } catch (_) {
+            // Lock may have been removed concurrently; retry acquisition
+          }
+          if (Date.now() >= deadline) {
+            throw new Error(`Timed out acquiring HITL state lock: ${lockPath}`);
+          }
+          Atomics.wait(sleepBuf, 0, 0, 10);
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    try {
+      this._loadFromDisk();
+      return fn();
+    } finally {
+      try {
+        fs.closeSync(fd);
+      } catch (_) {}
+      try {
+        fs.unlinkSync(lockPath);
+      } catch (_) {}
     }
   }
 
@@ -365,6 +432,7 @@ export class AsyncHitlSlackGate {
       if (!raw.trim()) return;
       const parsed = JSON.parse(raw);
       const records = Array.isArray(parsed?.gates) ? parsed.gates : [];
+      this.gates.clear();
       for (const gate of records) {
         if (gate && typeof gate.gateId === 'string') {
           this.gates.set(gate.gateId, gate);
@@ -376,12 +444,12 @@ export class AsyncHitlSlackGate {
   }
 
   /**
-   * Atomically persist all gate states to `stateFilePath` via `.tmp` write + `renameSync`.
+   * Atomically persist all gate states to `stateFilePath` via unique `.tmp` write + `renameSync`.
    */
   _persistToDisk() {
     if (!this.stateFilePath) return;
     fs.mkdirSync(path.dirname(this.stateFilePath), { recursive: true });
-    const tmpPath = `${this.stateFilePath}.tmp`;
+    const tmpPath = `${this.stateFilePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
     const serialized = JSON.stringify(
       {
         version: 1,
@@ -391,8 +459,15 @@ export class AsyncHitlSlackGate {
       null,
       2
     );
-    fs.writeFileSync(tmpPath, serialized, 'utf8');
-    fs.renameSync(tmpPath, this.stateFilePath);
+    try {
+      fs.writeFileSync(tmpPath, serialized, 'utf8');
+      fs.renameSync(tmpPath, this.stateFilePath);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch (_) {}
+      throw err;
+    }
   }
 
   /**
@@ -455,11 +530,15 @@ export class AsyncHitlSlackGate {
       decidedAt: null,
       reviewer: null,
       decisionReason: null,
+      resumeStatus: null,
+      resumeError: null,
       resumedResult: null
     };
 
-    this.gates.set(gateId, gate);
-    this._persistToDisk();
+    this._withStateLock(() => {
+      this.gates.set(gateId, gate);
+      this._persistToDisk();
+    });
 
     const slackPayload = buildSlackApprovalBlocks(gate);
     return {
@@ -482,30 +561,32 @@ export class AsyncHitlSlackGate {
    * @returns {{ ok: boolean, tool: string, summary: string, data: { gate: object|null } }}
    */
   getGateStatus(gateId, { nowMs = Date.now() } = {}) {
-    const gate = this.gates.get(gateId);
-    if (!gate) {
+    return this._withStateLock(() => {
+      const gate = this.gates.get(gateId);
+      if (!gate) {
+        return {
+          ok: false,
+          tool: 'krusch_hitl_status',
+          summary: `HITL gate ${gateId} not found.`,
+          data: { gate: null }
+        };
+      }
+
+      if (gate.status === 'PENDING_APPROVAL' && nowMs > gate.expiresAtMs) {
+        gate.status = 'EXPIRED';
+        gate.decidedAtMs = nowMs;
+        gate.decidedAt = new Date(nowMs).toISOString();
+        gate.decisionReason = 'Approval TTL expired before human decision.';
+        this._persistToDisk();
+      }
+
       return {
-        ok: false,
+        ok: true,
         tool: 'krusch_hitl_status',
-        summary: `HITL gate ${gateId} not found.`,
-        data: { gate: null }
+        summary: `HITL gate ${gateId} status is ${gate.status}.`,
+        data: { gate: structuredClone(gate) }
       };
-    }
-
-    if (gate.status === 'PENDING_APPROVAL' && nowMs > gate.expiresAtMs) {
-      gate.status = 'EXPIRED';
-      gate.decidedAtMs = nowMs;
-      gate.decidedAt = new Date(nowMs).toISOString();
-      gate.decisionReason = 'Approval TTL expired before human decision.';
-      this._persistToDisk();
-    }
-
-    return {
-      ok: true,
-      tool: 'krusch_hitl_status',
-      summary: `HITL gate ${gateId} status is ${gate.status}.`,
-      data: { gate: structuredClone(gate) }
-    };
+    });
   }
 
   /**
@@ -553,100 +634,211 @@ export class AsyncHitlSlackGate {
       };
     }
 
-    const parsedPayload = parseSlackDecisionPayload(payload, rawBody);
-    if (!parsedPayload.ok) {
+    // Always parse the decision strictly from HMAC-verified rawBody bytes.
+    const parsedFromRaw = parseSlackDecisionPayload(null, rawBody);
+    if (!parsedFromRaw.ok) {
       return {
         ok: false,
         tool: 'krusch_hitl_webhook',
-        summary: parsedPayload.error,
+        summary: parsedFromRaw.error,
         data: {
           status: 'INVALID_PAYLOAD',
-          reason: parsedPayload.error
+          reason: parsedFromRaw.error
         }
       };
     }
 
-    const { gateId, decision, reviewer, reason } = parsedPayload.data;
-    const gate = this.gates.get(gateId);
-    if (!gate) {
-      return {
-        ok: false,
-        tool: 'krusch_hitl_webhook',
-        summary: `Unknown HITL gate ${gateId}.`,
-        data: {
-          status: 'NOT_FOUND',
-          gate: null,
-          resumed: false,
-          resumedResult: null
-        }
-      };
-    }
-
-    if (gate.status !== 'PENDING_APPROVAL') {
-      return {
-        ok: false,
-        tool: 'krusch_hitl_webhook',
-        summary: `HITL gate ${gateId} is already in terminal state ${gate.status}.`,
-        data: {
-          status: gate.status,
-          alreadyDecided: true,
-          gate: structuredClone(gate),
-          resumed: false,
-          resumedResult: gate.resumedResult
-        }
-      };
-    }
-
-    if (nowMs > gate.expiresAtMs) {
-      gate.status = 'EXPIRED';
-      gate.decidedAtMs = nowMs;
-      gate.decidedAt = new Date(nowMs).toISOString();
-      gate.decisionReason = 'Approval TTL expired before webhook arrived.';
-      this._persistToDisk();
-
-      return {
-        ok: false,
-        tool: 'krusch_hitl_webhook',
-        summary: `HITL gate ${gateId} expired at ${gate.expiresAt}; failing closed.`,
-        data: {
-          status: 'EXPIRED',
-          gate: structuredClone(gate),
-          resumed: false,
-          resumedResult: null
-        }
-      };
-    }
-
-    gate.status = decision;
-    gate.decidedAtMs = nowMs;
-    gate.decidedAt = new Date(nowMs).toISOString();
-    gate.reviewer = reviewer;
-    gate.decisionReason = reason;
-    this._persistToDisk();
-
-    let resumed = false;
-    let resumedResult = null;
-    if (decision === 'APPROVED' && typeof onResume === 'function') {
-      try {
-        resumedResult = await onResume(structuredClone(gate));
-        resumed = true;
-        gate.resumedResult = resumedResult;
-        this._persistToDisk();
-      } catch (err) {
-        gate.resumeError = err?.message || String(err);
-        this._persistToDisk();
+    if (payload !== null && payload !== undefined) {
+      const parsedOverride = parseSlackDecisionPayload(payload, '');
+      if (!parsedOverride.ok) {
         return {
           ok: false,
           tool: 'krusch_hitl_webhook',
-          summary: `HITL gate ${gateId} approved, but resume callback failed: ${gate.resumeError}`,
+          summary: `Caller payload does not match HMAC-verified rawBody: ${parsedOverride.error}`,
           data: {
-            status: 'RESUME_FAILED',
-            gate: structuredClone(gate),
-            resumed: false,
-            resumedResult: null,
-            reason: gate.resumeError
+            status: 'INVALID_PAYLOAD',
+            reason: `Caller payload does not match HMAC-verified rawBody: ${parsedOverride.error}`
           }
         };
+      }
+      if (
+        parsedOverride.data.gateId !== parsedFromRaw.data.gateId ||
+        parsedOverride.data.decision !== parsedFromRaw.data.decision ||
+        parsedOverride.data.reviewer !== parsedFromRaw.data.reviewer ||
+        (parsedOverride.data.reason ?? null) !== (parsedFromRaw.data.reason ?? null)
+      ) {
+        const mismatchReason = 'Caller payload disagrees with HMAC-verified rawBody.';
+        return {
+          ok: false,
+          tool: 'krusch_hitl_webhook',
+          summary: mismatchReason,
+          data: {
+            status: 'INVALID_PAYLOAD',
+            reason: mismatchReason
+          }
+        };
+      }
+    }
+
+    const { gateId, decision, reviewer, reason } = parsedFromRaw.data;
+
+    const phaseA = this._withStateLock(() => {
+      const gate = this.gates.get(gateId);
+      if (!gate) {
+        return {
+          earlyReturn: {
+            ok: false,
+            tool: 'krusch_hitl_webhook',
+            summary: `Unknown HITL gate ${gateId}.`,
+            data: {
+              status: 'NOT_FOUND',
+              gate: null,
+              resumed: false,
+              resumedResult: null
+            }
+          }
+        };
+      }
+
+      if (gate.status !== 'PENDING_APPROVAL') {
+        const canResumeApproved =
+          gate.status === 'APPROVED' &&
+          decision === 'APPROVED' &&
+          gate.resumeStatus !== 'COMPLETED' &&
+          typeof onResume === 'function';
+
+        if (canResumeApproved) {
+          if (this._inFlightResumes.has(gateId)) {
+            return {
+              earlyReturn: {
+                ok: false,
+                tool: 'krusch_hitl_webhook',
+                summary: `HITL gate ${gateId} resume is already in progress.`,
+                data: {
+                  status: 'RESUME_IN_PROGRESS',
+                  alreadyDecided: false,
+                  gate: structuredClone(gate),
+                  resumed: false,
+                  resumedResult: null
+                }
+              }
+            };
+          }
+          if (gate.resumeStatus !== 'PENDING' && gate.resumeStatus !== 'FAILED') {
+            gate.resumeStatus = 'PENDING';
+            this._persistToDisk();
+          }
+          return {
+            shouldResume: true,
+            gateSnapshot: structuredClone(gate),
+            isRetryResume: true
+          };
+        }
+
+        return {
+          earlyReturn: {
+            ok: false,
+            tool: 'krusch_hitl_webhook',
+            summary: `HITL gate ${gateId} is already in terminal state ${gate.status}.`,
+            data: {
+              status: gate.status,
+              alreadyDecided: true,
+              gate: structuredClone(gate),
+              resumed: false,
+              resumedResult: gate.resumedResult
+            }
+          }
+        };
+      }
+
+      if (nowMs > gate.expiresAtMs) {
+        gate.status = 'EXPIRED';
+        gate.decidedAtMs = nowMs;
+        gate.decidedAt = new Date(nowMs).toISOString();
+        gate.decisionReason = 'Approval TTL expired before webhook arrived.';
+        this._persistToDisk();
+
+        return {
+          earlyReturn: {
+            ok: false,
+            tool: 'krusch_hitl_webhook',
+            summary: `HITL gate ${gateId} expired at ${gate.expiresAt}; failing closed.`,
+            data: {
+              status: 'EXPIRED',
+              gate: structuredClone(gate),
+              resumed: false,
+              resumedResult: null
+            }
+          }
+        };
+      }
+
+      gate.status = decision;
+      gate.decidedAtMs = nowMs;
+      gate.decidedAt = new Date(nowMs).toISOString();
+      gate.reviewer = reviewer;
+      gate.decisionReason = reason;
+      gate.resumeStatus = decision === 'APPROVED' ? 'PENDING' : null;
+      gate.resumeError = null;
+      this._persistToDisk();
+
+      return {
+        shouldResume: decision === 'APPROVED' && typeof onResume === 'function',
+        gateSnapshot: structuredClone(gate),
+        isRetryResume: false
+      };
+    });
+
+    if (phaseA.earlyReturn) {
+      return phaseA.earlyReturn;
+    }
+
+    let resumed = false;
+    let resumedResult = null;
+    let finalGate = phaseA.gateSnapshot;
+
+    if (phaseA.shouldResume) {
+      this._inFlightResumes.add(gateId);
+      try {
+        resumedResult = await onResume(structuredClone(phaseA.gateSnapshot));
+        resumed = true;
+        finalGate = this._withStateLock(() => {
+          const current = this.gates.get(gateId);
+          if (current) {
+            current.resumeStatus = 'COMPLETED';
+            current.resumedResult = resumedResult;
+            current.resumeError = null;
+            this._persistToDisk();
+            return structuredClone(current);
+          }
+          return phaseA.gateSnapshot;
+        });
+      } catch (err) {
+        const errMsg = err?.message || String(err);
+        finalGate = this._withStateLock(() => {
+          const current = this.gates.get(gateId);
+          if (current) {
+            current.resumeStatus = 'FAILED';
+            current.resumeError = errMsg;
+            this._persistToDisk();
+            return structuredClone(current);
+          }
+          return phaseA.gateSnapshot;
+        });
+        return {
+          ok: false,
+          tool: 'krusch_hitl_webhook',
+          summary: `HITL gate ${gateId} approved, but resume callback failed: ${errMsg}`,
+          data: {
+            status: 'RESUME_FAILED',
+            gate: finalGate,
+            resumed: false,
+            resumedResult: null,
+            reason: errMsg
+          }
+        };
+      } finally {
+        this._inFlightResumes.delete(gateId);
       }
     }
 
@@ -655,8 +847,8 @@ export class AsyncHitlSlackGate {
       tool: 'krusch_hitl_webhook',
       summary: `HITL gate ${gateId} ${decision.toLowerCase()} by ${reviewer}.`,
       data: {
-        status: gate.status,
-        gate: structuredClone(gate),
+        status: finalGate.status,
+        gate: finalGate,
         resumed,
         resumedResult
       }
@@ -671,30 +863,32 @@ export class AsyncHitlSlackGate {
    * @returns {{ ok: boolean, tool: string, summary: string, data: { expiredCount: number, expiredGateIds: string[] } }}
    */
   sweepExpiredGates({ nowMs = Date.now() } = {}) {
-    const expiredGateIds = [];
+    return this._withStateLock(() => {
+      const expiredGateIds = [];
 
-    for (const gate of this.gates.values()) {
-      if (gate.status === 'PENDING_APPROVAL' && nowMs > gate.expiresAtMs) {
-        gate.status = 'EXPIRED';
-        gate.decidedAtMs = nowMs;
-        gate.decidedAt = new Date(nowMs).toISOString();
-        gate.decisionReason = 'Expired during scheduled HITL TTL sweep.';
-        expiredGateIds.push(gate.gateId);
+      for (const gate of this.gates.values()) {
+        if (gate.status === 'PENDING_APPROVAL' && nowMs > gate.expiresAtMs) {
+          gate.status = 'EXPIRED';
+          gate.decidedAtMs = nowMs;
+          gate.decidedAt = new Date(nowMs).toISOString();
+          gate.decisionReason = 'Expired during scheduled HITL TTL sweep.';
+          expiredGateIds.push(gate.gateId);
+        }
       }
-    }
 
-    if (expiredGateIds.length > 0) {
-      this._persistToDisk();
-    }
-
-    return {
-      ok: true,
-      tool: 'krusch_hitl_sweep',
-      summary: `Swept ${expiredGateIds.length} expired HITL gate(s).`,
-      data: {
-        expiredCount: expiredGateIds.length,
-        expiredGateIds
+      if (expiredGateIds.length > 0) {
+        this._persistToDisk();
       }
-    };
+
+      return {
+        ok: true,
+        tool: 'krusch_hitl_sweep',
+        summary: `Swept ${expiredGateIds.length} expired HITL gate(s).`,
+        data: {
+          expiredCount: expiredGateIds.length,
+          expiredGateIds
+        }
+      };
+    });
   }
 }
