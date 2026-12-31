@@ -461,6 +461,9 @@ export function atomicWriteFile(targetPath, content, fsOps = fs, options = {}) {
         console.warn(`[KruschStateManager] Failed to close fd for ${tempPath} after write/fsync error: ${closeErr.message}`);
       }
     }
+    if (typeof options?.beforeRename === 'function') {
+      options.beforeRename();
+    }
     fsOps.renameSync(tempPath, targetPath);
   } catch (err) {
     try {
@@ -712,6 +715,7 @@ function rollbackRenamedDiskItems(items, fsOps, options = {}) {
       const writeOpts = {
         ...(mode !== undefined ? { mode } : {}),
         ...(item.reservedRollbackTempFileName ? { tempFileName: item.reservedRollbackTempFileName } : {}),
+        beforeRename: () => assertRollbackDestinationSafe(destGuard),
         onTempCreated: (tempFileName) => {
           if (!item.rollbackTempNames) item.rollbackTempNames = [];
           if (!item.rollbackTempNames.includes(tempFileName)) {
@@ -739,16 +743,21 @@ function rollbackRenamedDiskItems(items, fsOps, options = {}) {
 
 async function persistRollbackTempNamesToJournals(queryFn, taskId, journalRows, recordedByDiffId, { throwOnError = false } = {}) {
   if (!recordedByDiffId || recordedByDiffId.size === 0) return;
-  for (const jRow of (journalRows || [])) {
+  const rows = Array.isArray(journalRows) ? journalRows : [];
+  const matchedDiffIds = new Set();
+  for (const jRow of rows) {
     const entries = parseJournalFiles(jRow.files);
     let mutated = false;
+    const rowMatchedIds = [];
     const updatedEntries = entries.map((entry) => {
       if (!entry || entry.diffId === undefined || entry.diffId === null) return entry;
-      const added = recordedByDiffId.get(Number(entry.diffId));
+      const numericDiffId = Number(entry.diffId);
+      const added = recordedByDiffId.get(numericDiffId);
       if (!added || added.length === 0) return entry;
       const existing = Array.isArray(entry.rollbackTempNames) ? entry.rollbackTempNames : [];
       const merged = Array.from(new Set([...existing, ...added]));
       mutated = true;
+      rowMatchedIds.push(numericDiffId);
       return {
         ...entry,
         rollbackTempNames: merged,
@@ -757,15 +766,40 @@ async function persistRollbackTempNamesToJournals(queryFn, taskId, journalRows, 
     });
     if (mutated) {
       try {
-        await queryFn(
+        const updateRes = await queryFn(
           `UPDATE krusch_apply_journal SET files = $1 WHERE id = $2 AND task_id = $3`,
           [JSON.stringify(updatedEntries), jRow.id, taskId]
         );
+        if (throwOnError && updateRes && typeof updateRes.rowCount === 'number' && updateRes.rowCount === 0) {
+          const err = new Error(
+            `ROLLBACK_JOURNAL_PERSIST_FAILED: journal row ${jRow.id} for task ${taskId} was not updated (rowCount=0)`
+          );
+          err.code = 'ROLLBACK_JOURNAL_PERSIST_FAILED';
+          throw err;
+        }
         jRow.files = updatedEntries;
+        for (const id of rowMatchedIds) {
+          matchedDiffIds.add(id);
+        }
       } catch (err) {
         if (throwOnError) throw err;
         console.warn(`[KruschStateManager] Failed persisting rollback temp names to journal ${jRow.id}: ${err.message}`);
       }
+    }
+  }
+  if (throwOnError && rows.length > 0) {
+    const missingIds = [];
+    for (const diffId of recordedByDiffId.keys()) {
+      if (!matchedDiffIds.has(Number(diffId))) {
+        missingIds.push(diffId);
+      }
+    }
+    if (missingIds.length > 0) {
+      const err = new Error(
+        `ROLLBACK_JOURNAL_PERSIST_FAILED: incomplete durable journal coverage for diffId(s) [${missingIds.join(', ')}] on task ${taskId}`
+      );
+      err.code = 'ROLLBACK_JOURNAL_PERSIST_FAILED';
+      throw err;
     }
   }
 }
@@ -1472,8 +1506,15 @@ export class KruschStateManager {
             };
           });
 
-          // Clean orphaned temp files for all files in this batch (propagating directory EIO/EACCES)
+          // Clean orphaned temp files for all files in this batch (revalidating parent symlinks & propagating I/O errors)
           for (const item of inspected) {
+            assertRollbackDestinationSafe({
+              canonicalBaseProject: item.canonicalProjectPath || item.diff?.project_path || null,
+              relPath: item.relativeFilePath || item.diff?.file_path || null,
+              expectedFullPath: item.fullPath,
+              fsOps,
+              allowSymlink: Boolean(item.journalEntry?.wasSymlink)
+            });
             cleanOrphanedTempFiles(item.fullPath, fsOps, {
               throwOnIoError: true,
               ownedTempNames: item.ownedTempNames
@@ -2355,7 +2396,8 @@ export class KruschStateManager {
                   fsOps,
                   {
                     ...(typeof item.originalMode === 'number' ? { mode: item.originalMode } : {}),
-                    ...(rbTempFileName ? { tempFileName: rbTempFileName } : {})
+                    ...(rbTempFileName ? { tempFileName: rbTempFileName } : {}),
+                    beforeRename: () => assertRollbackDestinationSafe(destGuard)
                   }
                 );
               } else {
@@ -2366,24 +2408,35 @@ export class KruschStateManager {
                 }
               }
             } catch (rbErr) {
-              if (rbErr?.code !== 'ENOENT') {
-                rollbackErrors.push({
-                  filePath: item.diff.file_path,
-                  error: rbErr.message,
-                  code: rbErr.code || null
-                });
-              }
+              rollbackErrors.push({
+                filePath: item.diff.file_path,
+                error: rbErr.message,
+                code: rbErr.code || null
+              });
             }
           }
         }
 
-        // Clean up remaining temp files
+        // Clean up remaining temp files (revalidating parent symlinks before unlinking)
         for (const item of preparedFiles) {
           if (item.tempPath) {
             try {
+              assertRollbackDestinationSafe({
+                canonicalBaseProject: item.canonicalProjectPath || canonicalBaseProject,
+                relPath: item.relativeFilePath || item.diff.file_path,
+                expectedFullPath: item.fullPath,
+                fsOps,
+                allowSymlink: false
+              });
               fsOps.unlinkSync(item.tempPath);
             } catch (cleanupErr) {
-              if (cleanupErr?.code !== 'ENOENT') {
+              if (cleanupErr?.code === 'JOURNAL_PATH_ESCAPE') {
+                rollbackErrors.push({
+                  filePath: item.diff.file_path,
+                  error: cleanupErr.message,
+                  code: cleanupErr.code
+                });
+              } else if (cleanupErr?.code !== 'ENOENT') {
                 console.warn(`[KruschStateManager] Failed to unlink temp file ${item.tempPath} after apply failure: ${cleanupErr.message}`);
               }
             }

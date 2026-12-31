@@ -182,6 +182,16 @@ function scanJsLineLexicalStates(lines) {
         j++;
         continue;
       }
+      if (
+        ch === '/' &&
+        ((j > 0 && line[j - 1] === '<' && (next === '>' || /^[a-zA-Z_$][\w$.-]*\s*>/.test(line.slice(j + 1)))) ||
+          next === '>')
+      ) {
+        // JSX closing tag (`</tag>`, `</>`) or self-closing tag (`/>`) — never a regex literal
+        regexAllowed = false;
+        afterDot = false;
+        continue;
+      }
       if (ch === '/' && regexAllowed) {
         inRegex = true;
         inRegexCharClass = false;
@@ -244,6 +254,11 @@ function scanJsLineLexicalStates(lines) {
         afterDot = false;
       } else if (ch === ')' || ch === ']') {
         regexAllowed = false;
+        afterDot = false;
+      } else if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
+        // Postfix `++`/`--` (when regexAllowed is false) produces a value -> keep regexAllowed=false so `/` is division.
+        // Prefix `++`/`--` (when regexAllowed is true) precedes an operand -> keep regexAllowed=true.
+        j++;
         afterDot = false;
       } else if ('([,;:?=!~&|^+-*/%<>'.includes(ch)) {
         regexAllowed = true;

@@ -580,6 +580,122 @@ test('R03-L1 #7 (Cross-lens L2 #1): getTask includes ordered events from krusch_
   }
 });
 
+test('R04-L1 #2 & #3: applyDiffBatch rollback preserves APPLYING on ENOENT restore fault and skips unlinking temps across swapped parent symlink', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r04-apply-'));
+  const taskIdEnoent = `r04_enoent_${Date.now()}`;
+  const taskIdSwap = `r04_swap_${Date.now()}`;
+  try {
+    // Subcase A: ENOENT during rollback restore must NOT be suppressed (preserve APPLYING + COMPOUND_ROLLBACK_FAILED)
+    const projA = path.join(root, 'projA');
+    fs.mkdirSync(projA, { recursive: true });
+    const realProjA = fs.realpathSync(projA);
+    fs.writeFileSync(path.join(realProjA, 'a.js'), 'BASE_A\n', 'utf8');
+    fs.writeFileSync(path.join(realProjA, 'b.js'), 'BASE_B\n', 'utf8');
+
+    await KruschStateManager.createTask({
+      id: taskIdEnoent, goal: 'R04 ENOENT rollback', projectPath: realProjA, phase: HARNESS_PHASES.APPROVAL_GATE
+    });
+    await KruschStateManager.recordVerificationRun(taskIdEnoent, {
+      command: 'true', exitCode: 0, stdout: 'ok', stderr: '', passed: true
+    });
+    await KruschStateManager.stageDiff(taskIdEnoent, {
+      filePath: 'a.js', originalContent: 'BASE_A\n', stagedContent: 'STAGED_A\n', diffPatch: 'p1', projectPath: realProjA
+    });
+    await KruschStateManager.stageDiff(taskIdEnoent, {
+      filePath: 'b.js', originalContent: 'BASE_B\n', stagedContent: 'STAGED_B\n', diffPatch: 'p2', projectPath: realProjA
+    });
+
+    let renameCountA = 0;
+    const spyFsA = {
+      ...fs,
+      renameSync: (src, dst) => {
+        renameCountA++;
+        if (renameCountA === 2) {
+          const err = new Error('ENOSPC on b.js');
+          err.code = 'ENOSPC';
+          throw err;
+        }
+        return fs.renameSync(src, dst);
+      },
+      openSync: (p, ...args) => {
+        if (String(p).includes('.krusch-atomic-tmp-')) {
+          const err = new Error('ENOENT during rollback restore');
+          err.code = 'ENOENT';
+          throw err;
+        }
+        return fs.openSync(p, ...args);
+      }
+    };
+
+    await assert.rejects(
+      () => KruschStateManager.applyDiffBatch(taskIdEnoent, null, realProjA, { fsOps: spyFsA }),
+      (err) => err.code === 'COMPOUND_ROLLBACK_FAILED'
+    );
+    assert.equal(fs.readFileSync(path.join(realProjA, 'a.js'), 'utf8'), 'STAGED_A\n');
+    const jA = await query(`SELECT state FROM krusch_apply_journal WHERE task_id = $1`, [taskIdEnoent]);
+    assert.equal(jA.rows[0].state, 'APPLYING', 'Journal must stay APPLYING when ENOENT aborts rollback');
+
+    // Subcase B: parent symlink swap on b.js rename failure must prevent unlinking b.js temp file through symlink
+    const projB = path.join(root, 'projB');
+    const subB = path.join(projB, 'sub');
+    const outsideB = path.join(root, 'outsideB');
+    fs.mkdirSync(subB, { recursive: true });
+    fs.mkdirSync(outsideB, { recursive: true });
+    const realProjB = fs.realpathSync(projB);
+    const realSubB = fs.realpathSync(subB);
+    fs.writeFileSync(path.join(realSubB, 'a.js'), 'BASE_A\n', 'utf8');
+    fs.writeFileSync(path.join(realSubB, 'b.js'), 'BASE_B\n', 'utf8');
+
+    await KruschStateManager.createTask({
+      id: taskIdSwap, goal: 'R04 temp cleanup symlink guard', projectPath: realProjB, phase: HARNESS_PHASES.APPROVAL_GATE
+    });
+    await KruschStateManager.recordVerificationRun(taskIdSwap, {
+      command: 'true', exitCode: 0, stdout: 'ok', stderr: '', passed: true
+    });
+    await KruschStateManager.stageDiff(taskIdSwap, {
+      filePath: 'sub/a.js', originalContent: 'BASE_A\n', stagedContent: 'STAGED_A\n', diffPatch: 'p1', projectPath: realProjB
+    });
+    await KruschStateManager.stageDiff(taskIdSwap, {
+      filePath: 'sub/b.js', originalContent: 'BASE_B\n', stagedContent: 'STAGED_B\n', diffPatch: 'p2', projectPath: realProjB
+    });
+
+    let renameCountB = 0;
+    let swappedB = false;
+    let unlinkedThroughSymlink = false;
+    const spyFsB = {
+      ...fs,
+      renameSync: (src, dst) => {
+        renameCountB++;
+        if (renameCountB === 2) {
+          swappedB = true;
+          fs.renameSync(realSubB, path.join(root, 'subB_orig'));
+          fs.symlinkSync(outsideB, realSubB);
+          const err = new Error('ENOSPC on sub/b.js');
+          err.code = 'ENOSPC';
+          throw err;
+        }
+        return fs.renameSync(src, dst);
+      },
+      unlinkSync: (p) => {
+        if (swappedB && String(p).includes('sub/.b.js.krusch-tmp-')) {
+          unlinkedThroughSymlink = true;
+        }
+        return fs.unlinkSync(p);
+      }
+    };
+
+    await assert.rejects(
+      () => KruschStateManager.applyDiffBatch(taskIdSwap, null, realProjB, { fsOps: spyFsB }),
+      (err) => err.code === 'COMPOUND_ROLLBACK_FAILED'
+    );
+    assert.equal(swappedB, true);
+    assert.equal(unlinkedThroughSymlink, false, 'Must NOT unlink remaining temp file through swapped parent symlink');
+  } finally {
+    await cleanupTestTasks([taskIdEnoent, taskIdSwap]);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test.after(async () => {
   await pool.end();
 });
