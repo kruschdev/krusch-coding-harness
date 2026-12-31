@@ -555,6 +555,9 @@ export function startBridgeServer(options = {}) {
   const shutdownTimeoutMs = Math.max(50, Number(options.shutdownTimeoutMs ?? 5000));
   const activeBridgeTasks = new Set();
   let shuttingDown = false;
+  let cleanupStarted = false;
+  let closeRequested = false;
+  let serverClosed = false;
   const hitlGate =
     options.hitlGate ||
     new AsyncHitlSlackGate({
@@ -1156,14 +1159,14 @@ export function startBridgeServer(options = {}) {
     }
   });
 
+  const origClose = server.close.bind(server);
+
   const cleanup = async () => {
-    if (shuttingDown) return;
+    if (cleanupStarted) return;
+    cleanupStarted = true;
     shuttingDown = true;
     process.removeListener('SIGINT', cleanup);
     process.removeListener('SIGTERM', cleanup);
-    try {
-      server.close();
-    } catch (_) {}
     const deadlineAt = Date.now() + shutdownTimeoutMs;
     const awaitWithinDeadline = async (workPromise) => {
       const remainingMs = deadlineAt - Date.now();
@@ -1183,6 +1186,25 @@ export function startBridgeServer(options = {}) {
         if (timer) clearTimeout(timer);
       }
     };
+    const serverClosedPromise = serverClosed
+      ? Promise.resolve()
+      : new Promise((resolve) => {
+          server.once('close', resolve);
+          if (!closeRequested) {
+            closeRequested = true;
+            try {
+              origClose();
+            } catch (_) {
+              resolve();
+            }
+          }
+        });
+    const closedInTime = await awaitWithinDeadline(serverClosedPromise);
+    if (!closedInTime) {
+      try {
+        server.closeAllConnections?.();
+      } catch (_) {}
+    }
     if (activeBridgeTasks.size > 0) {
       await awaitWithinDeadline(Promise.allSettled(Array.from(activeBridgeTasks)));
     }
@@ -1200,12 +1222,13 @@ export function startBridgeServer(options = {}) {
   };
   process.on('SIGINT', cleanup);
   process.on('SIGTERM', cleanup);
-  const origClose = server.close.bind(server);
   server.close = (...args) => {
     shuttingDown = true;
+    closeRequested = true;
     return origClose(...args);
   };
   server.once('close', () => {
+    serverClosed = true;
     shuttingDown = true;
     process.removeListener('SIGINT', cleanup);
     process.removeListener('SIGTERM', cleanup);

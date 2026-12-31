@@ -125,7 +125,10 @@ export function deobfuscateCommand(command, depth = 0) {
   out = out.replace(/\x00/g, '');
 
   // 2. Decode ANSI-C `$'...'` hex/octal/escaped segments before quote/backslash stripping
-  out = out.replace(/\$'((?:\\.|[^'\\])*)'/g, (_, inner) => decodeAnsiCQuotedBody(inner));
+  out = out.replace(/\$'((?:\\.|[^'\\])*)'/g, (_, inner) => {
+    const decoded = decodeAnsiCQuotedBody(inner);
+    return decoded === '' ? '""' : decoded;
+  });
 
   // 3. Expand `${IFS}` / `$IFS` separators and empty subshell placeholders
   out = out.replace(/\$\{IFS[^}]*\}/gi, ' ');
@@ -139,16 +142,15 @@ export function deobfuscateCommand(command, depth = 0) {
   while (out.includes(emptyTokenSentinel)) {
     emptyTokenSentinel += '_';
   }
-  out = out.replace(/(?<=^|[\s;|&()])(?:""|'')+(?=$|[\s;|&()])/g, emptyTokenSentinel);
-
   // Strip intra-word empty quotes and unquote non-whitespace quote segments (`r'm' -"r"f "/"` -> `rm -rf /`)
   // Preserves spaces inside quoted multi-word strings (`sh -c "rm -rf /"`, `"my folder /"`).
   let prev;
   do {
     prev = out;
+    out = out.replace(/(?<=^|[\s;|&()])(?:""|'')+(?=$|[\s;|&()])/g, emptyTokenSentinel);
     out = out.replace(/''|""/g, '');
-    out = out.replace(/'([^'\s]*)'/g, '$1');
-    out = out.replace(/"([^"\s]*)"/g, '$1');
+    out = out.replace(/'([^'\s]+)'/g, '$1');
+    out = out.replace(/"([^"\s]+)"/g, '$1');
   } while (out !== prev);
 
   // 5. Strip intra-word backslash escapes (`\r\m`, `-\r\f`, `\/`) while keeping `\ ` escaped spaces
@@ -247,7 +249,7 @@ function matchesRootOrHomeWipe(normalizedInput, depth = 0) {
     /^(?:\/|\/\*+|\/\.\*|\.\.(?:\/\.\.)*\/?\*?|~|~\/\*?|~\/|\$HOME(?:\/\*?|\/)?|\$\{HOME\}(?:\/\*?|\/)?|\/(?:bin|boot|dev|etc|home|lib|lib64|proc|root|sbin|sys|usr|var)\/?\*?)$/;
 
   for (const segment of splitShellSubcommands(normalizedInput)) {
-    const rawTokens = segment.match(/(?:"[^"]*"|'[^']*'|\S)+/g);
+    const rawTokens = segment.match(/(?:\\.|"[^"]*"|'[^']*'|\S)+/g);
     if (!rawTokens || rawTokens.length === 0) continue;
 
     let idx = 0;
@@ -286,14 +288,10 @@ function matchesRootOrHomeWipe(normalizedInput, depth = 0) {
               if (depth >= 5) {
                 return true;
               }
-              let unquotedPayload = splitPayload;
-              if (
-                unquotedPayload.length >= 2 &&
-                ((unquotedPayload.startsWith('"') && unquotedPayload.endsWith('"')) ||
-                  (unquotedPayload.startsWith("'") && unquotedPayload.endsWith("'")))
-              ) {
-                unquotedPayload = unquotedPayload.slice(1, -1);
-              }
+              const unquotedPayload = splitPayload.replace(
+                /"([^"]*)"|'([^']*)'|\\([\s\S])/g,
+                (_, dq, sq, esc) => dq ?? sq ?? esc
+              );
               const unquotedTrimmed = unquotedPayload.trim();
               const remainingTokens = rawTokens.slice(idx);
               const rebuiltParts = [];

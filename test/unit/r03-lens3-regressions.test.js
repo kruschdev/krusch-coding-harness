@@ -522,3 +522,109 @@ test('R03-L3 #7 [P1]: bridge tests stay deterministic even when ambient KRUSCH_B
     }
   }
 });
+
+test('R04-L3 #1 & #2 [P1]: server.close() does not disarm SIGTERM cleanup, and SIGTERM awaits 503 delivery before exiting', async () => {
+  await withClearedBridgeToken(async () => {
+    const origCreateTask = KruschStateManager.createTask;
+    const origRunTask = KruschStateMachine.prototype.runTask;
+    const origExit = process.exit;
+    let createCalls = 0;
+    let exitCode = null;
+    let exitResolve = null;
+    const exitCalled = new Promise((r) => {
+      exitResolve = r;
+    });
+
+    KruschStateManager.createTask = async () => {
+      createCalls += 1;
+      return {};
+    };
+    KruschStateMachine.prototype.runTask = async () => ({ status: 'COMMITTED' });
+    process.exit = (code) => {
+      exitCode = code;
+      if (exitResolve) exitResolve(code);
+    };
+
+    const listenersBefore = new Set(process.listeners('SIGTERM'));
+    const server = startBridgeServer({ port: 0, host: '127.0.0.1', shutdownTimeoutMs: 1000 });
+    await new Promise((r) => server.once('listening', r));
+    const { port } = server.address();
+    const addedSigterm = process.listeners('SIGTERM').find((fn) => !listenersBefore.has(fn));
+    assert.ok(addedSigterm, 'startBridgeServer must register SIGTERM cleanup listener');
+
+    try {
+      let stillWaitingBeforeBodyEnd = false;
+      const statusPromise = new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port,
+            path: '/api/harness/run',
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Transfer-Encoding': 'chunked',
+            },
+          },
+          (res) => {
+            assert.equal(res.headers.connection, 'close', '503 shutdown rejection must send Connection: close');
+            res.resume();
+            res.on('end', () => resolve(res.statusCode));
+          },
+        );
+        req.on('error', reject);
+        req.write('{"goal":"signal-mid-body",');
+        setTimeout(() => {
+          // Calling server.close() first must NOT disarm SIGTERM cleanup!
+          server.close();
+          // Invoke the bridge's own SIGTERM cleanup handler while request is still open
+          addedSigterm();
+          setTimeout(() => {
+            // While body is still open, SIGTERM cleanup must still be awaiting server closure (exitCode === null)
+            stillWaitingBeforeBodyEnd = exitCode === null;
+            req.end('"useMock":true}');
+          }, 35);
+        }, 25);
+      });
+
+      const status = await statusPromise;
+      await exitCalled;
+      assert.equal(stillWaitingBeforeBodyEnd, true, 'SIGTERM cleanup must wait for in-flight request before calling process.exit(0)');
+      assert.equal(status, 503, 'In-flight partial-body request must receive 503 during SIGTERM shutdown');
+      assert.equal(exitCode, 0, 'SIGTERM cleanup must still run and call process.exit(0) even after server.close()');
+      assert.equal(createCalls, 0);
+    } finally {
+      server.closeAllConnections?.();
+      try {
+        server.close();
+      } catch (_) {}
+      process.removeListener('SIGTERM', addedSigterm);
+      process.exit = origExit;
+      KruschStateManager.createTask = origCreateTask;
+      KruschStateMachine.prototype.runTask = origRunTask;
+    }
+  });
+});
+
+test('R04-L3 #3 & #4 [P1]: policy-floor blocks nested empty quotes, empty $"" ANSI-C tokens, mixed-quote env -S, and escaped-space env -S', () => {
+  const floor = createKruschPolicyFloor();
+
+  const forbidden = [
+    'env -u "\'\'" rm -rf /',
+    'env -u \'""\' rm -rf /',
+    'sudo -p "\'\'" rm -rf /',
+    "sudo -D $'' rm -rf /",
+    "env -S 'rm '\"-rf /\"",
+    "env -S 'rm '-rf /",
+    "env --split-string='rm '\"-rf /\"",
+    'env -S rm\\ -rf\\ /',
+  ];
+  for (const cmd of forbidden) {
+    const res = floor.evaluate('run_command', { command: cmd });
+    assert.equal(res.forbidden, true, `Expected FORBIDDEN for: ${cmd}`);
+  }
+
+  // Benign commands and intra-word empty ANSI-C stripping still behave properly
+  assert.equal(floor.evaluate('run_command', { command: "env -S 'echo demo' rm -r /" }).forbidden, false);
+  assert.equal(floor.evaluate('run_command', { command: "r$''m -rf /" }).forbidden, true);
+});
