@@ -669,3 +669,45 @@ test('R05-L3 #1..#4 [P1]: policy-floor handles escaped trailing spaces, escaped 
     assert.equal(res.forbidden, false, `Expected ALLOWED for benign command: ${cmd}`);
   }
 });
+
+test('R06-L3 #1 & #2 [P1]: policy-floor preserves quoted backslash/quote tokens and all whitespace/metachar ANSI-C tokens', () => {
+  const floor = createKruschPolicyFloor();
+
+  const forbidden = [
+    'sudo -D "a\\\\" rm -rf /',
+    'env -u "\\\\" rm -rf /',
+    'rm -rf "\\\\" /',
+    'sh -c "sudo -D \\"a\\\\\\\\\\" rm -rf /"',
+    'rm -rf "a\\"b" / "c\\"d"',
+    'sudo -D "a\\"b" env -S "rm -rf /"',
+    'sudo -D "\\"" env -S "rm -rf /"',
+    'sudo -D "\'" env -S "rm -rf /"',
+    "sudo -D 'a\\' rm -rf /",
+    "env -u '\\' rm -rf /",
+    "rm -rf '\\' /",
+    'sudo -D \'a"b\' env -S "rm -rf /"',
+    "sudo -D $'\\x0b' rm -rf /",
+    "env -u $'\\x0c' rm -rf /",
+    "sudo -D $'\\u00a0' rm -rf /",
+    'sh -c $\'rm \\x27-rf\\x27 "/"\'',
+    "sudo -p $'a\\' b\\\\' rm -rf /",
+    "sudo -D $'a\\\\' rm -rf /",
+    "rm -rf $'\\\\' /",
+    "sh -c $'echo hi\\nrm -rf /'",
+  ];
+  for (const cmd of forbidden) {
+    const res = floor.evaluate('run_command', { command: cmd });
+    assert.equal(res.forbidden, true, `Expected FORBIDDEN for: ${cmd}`);
+  }
+
+  const allowed = [
+    "env -S $'echo demo' rm -r /",
+    "env -u $'a\\\\' echo demo",
+    'env -u "a\\\\" echo demo',
+    "env -u 'a\\' echo demo",
+  ];
+  for (const cmd of allowed) {
+    const res = floor.evaluate('run_command', { command: cmd });
+    assert.equal(res.forbidden, false, `Expected ALLOWED for benign command: ${cmd}`);
+  }
+});

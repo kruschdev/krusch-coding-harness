@@ -128,11 +128,12 @@ export function deobfuscateCommand(command, depth = 0) {
   out = out.replace(/\$'((?:\\.|[^'\\])*)'/g, (_, inner) => {
     const decoded = decodeAnsiCQuotedBody(inner);
     if (decoded === '') return '""';
-    if (/[ \t\r\n]/.test(decoded)) {
+    if (/[\s"'\\]/.test(decoded)) {
       const normalized = !/\S/.test(decoded) ? ' ' : decoded;
-      if (!normalized.includes("'")) return `'${normalized}'`;
-      if (!normalized.includes('"') && !normalized.includes('\\')) return `"${normalized}"`;
-      return normalized.replace(/([ \t])/g, '\\$1');
+      if (!normalized.includes("'") && !normalized.includes('\\') && /\s/.test(normalized)) {
+        return `'${normalized}'`;
+      }
+      return `"${normalized.replace(/([\\"$`])/g, '\\$1')}"`;
     }
     return decoded;
   });
@@ -156,10 +157,13 @@ export function deobfuscateCommand(command, depth = 0) {
     prev = out;
     out = out.replace(/(?<=^|[\s;|&()])(?:""|'')+(?=$|[\s;|&()])/g, emptyTokenSentinel);
     out = out.replace(/(?<!\\)''|(?<!\\)""/g, '');
-    out = out.replace(/(?<!\\)'([^'\s]+)'/g, '$1');
-    out = out.replace(/(?<!\\)"((?:\\.|[^"\s\\])+)"/g, (_, body) =>
-      body.replace(/\\(["\\$`])/g, '$1')
+    out = out.replace(/(?<!\\)'([^'\s]+)'/g, (full, body) =>
+      /[\s"'\\]/.test(body) ? full : body
     );
+    out = out.replace(/(?<!\\)"((?:\\.|[^"\s\\])+)"/g, (full, body) => {
+      const unescaped = body.replace(/\\(["\\$`])/g, '$1');
+      return /[\s"'\\]/.test(unescaped) ? full : unescaped;
+    });
   } while (out !== prev);
 
   // 5. Strip intra-word backslash escapes (`\r\m`, `-\r\f`, `\/`) while keeping `\ ` escaped spaces
