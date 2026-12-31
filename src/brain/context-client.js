@@ -75,20 +75,16 @@ export class KruschContextClient {
    * 3. Task symbols snapshotted in krusch_task_symbols.
    */
   static async assembleTaskContext(taskId, projectPath, options = {}) {
-    let authoritativeProjectPath = projectPath;
-    try {
-      const taskRes = await query(
-        'SELECT project_path FROM krusch_tasks WHERE id = $1',
-        [taskId],
-        { silent: true }
-      );
-      if (taskRes.rows?.[0]?.project_path) {
-        authoritativeProjectPath = taskRes.rows[0].project_path;
-      }
-    } catch (err) {
-      if (isKruschDebugEnabled()) {
-        console.warn('[KruschContextClient] Task project_path lookup failed:', err.message);
-      }
+    const taskRes = await query(
+      'SELECT project_path FROM krusch_tasks WHERE id = $1',
+      [taskId],
+      { silent: true }
+    );
+    const authoritativeProjectPath = taskRes?.rows?.[0]?.project_path;
+    if (!authoritativeProjectPath) {
+      const err = new Error(`TASK_NOT_FOUND: Cannot resolve authoritative project_path for task '${taskId}'.`);
+      err.code = 'TASK_NOT_FOUND';
+      throw err;
     }
     const canonicalRoot = resolveCanonicalProjectRoot(authoritativeProjectPath);
 
@@ -158,20 +154,25 @@ export class KruschContextClient {
       }
     }
 
-    // Query task symbols first
+    // Query task symbols strictly filtered by validated scopedFiles
     let symbols = [];
-    try {
-      const symRes = await query(
-        'SELECT file_path, symbol_name, symbol_type, start_line, end_line, signature FROM krusch_task_symbols WHERE task_id = $1 ORDER BY file_path, start_line ASC',
-        [taskId],
-        { silent: true }
-      );
-      if (symRes.rows?.length > 0) {
-        symbols = symRes.rows;
-      }
-    } catch (err) {
-      if (isKruschDebugEnabled()) {
-        console.warn('[KruschContextClient] Task symbols query failed:', err.message);
+    if (scopedFiles.length > 0) {
+      try {
+        const symRes = await query(
+          `SELECT file_path, symbol_name, symbol_type, start_line, end_line, signature
+           FROM krusch_task_symbols
+           WHERE task_id = $1 AND file_path = ANY($2::text[])
+           ORDER BY file_path, start_line ASC`,
+          [taskId, scopedFiles],
+          { silent: true }
+        );
+        if (symRes.rows?.length > 0) {
+          symbols = symRes.rows;
+        }
+      } catch (err) {
+        if (isKruschDebugEnabled()) {
+          console.warn('[KruschContextClient] Task symbols query failed:', err.message);
+        }
       }
     }
 
@@ -347,7 +348,8 @@ ${memoryLines}`;
    */
   static async getProjectFiles(projectPath, maxFiles = 50) {
     const files = [];
-    if (!fs.existsSync(projectPath)) return files;
+    const canonicalRoot = resolveCanonicalProjectRoot(projectPath) || projectPath;
+    if (!canonicalRoot || !fs.existsSync(canonicalRoot)) return files;
 
     function walk(dir) {
       if (files.length >= maxFiles) return;
@@ -355,7 +357,7 @@ ${memoryLines}`;
       for (const entry of entries) {
         if (entry.name.startsWith('.') || entry.name === 'node_modules' || entry.name === 'dist') continue;
         const fullPath = path.join(dir, entry.name);
-        const relPath = path.relative(projectPath, fullPath);
+        const relPath = path.relative(canonicalRoot, fullPath);
         if (entry.isDirectory()) {
           walk(fullPath);
         } else if (entry.isFile()) {
@@ -366,7 +368,7 @@ ${memoryLines}`;
     }
 
     try {
-      walk(projectPath);
+      walk(canonicalRoot);
     } catch (e) {
       // Ignore scan errors
     }
@@ -378,13 +380,14 @@ ${memoryLines}`;
    */
   static async recordMemory({ projectPath = '', category = 'general', content, tags = [], taskId = null }) {
     if (!content) return null;
+    const canonicalProject = projectPath ? (resolveCanonicalProjectRoot(projectPath) || '') : '';
     try {
       const sql = `
         INSERT INTO krusch_memories (project_path, category, content, tags, task_id, created_at)
         VALUES ($1, $2, $3, $4, $5, NOW())
         RETURNING *;
       `;
-      const res = await query(sql, [projectPath, category, content, tags, taskId]);
+      const res = await query(sql, [canonicalProject, category, content, tags, taskId]);
       return res.rows[0];
     } catch (err) {
       if (isKruschDebugEnabled()) {

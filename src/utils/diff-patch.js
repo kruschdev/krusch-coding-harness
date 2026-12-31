@@ -136,38 +136,32 @@ export function generateUnifiedDiff(filePath, oldContent = '', newContent = '', 
     return patchHeader;
   }
 
-  let edits = computeLCS(aLines, bLines);
+  const rawEdits = computeLCS(aLines, bLines);
 
-  // If final line is equal in text but trailing EOF newline differs between sides, emit delete + add
-  const lastEdit = edits[edits.length - 1];
-  if (
-    !isNewFile &&
-    !isDeletedFile &&
-    aLines.length > 0 &&
-    bLines.length > 0 &&
-    aHasTrailingNewline !== bHasTrailingNewline &&
-    lastEdit &&
-    lastEdit.type === 'equal'
-  ) {
-    edits = [
-      ...edits.slice(0, -1),
-      { type: 'delete', text: lastEdit.text },
-      { type: 'add', text: lastEdit.text },
-    ];
-  }
-
-  // Annotate edits with 0-based line indexes in old/new buffers for EOF newline markers
+  // Annotate edits with 0-based line indexes in old/new buffers for EOF newline markers.
+  // Split ANY equal edit whose EOF trailing-newline termination differs between old and new sides
+  // so `\ No newline at end of file` never attaches to an equal line.
   let oldCursor = 0;
   let newCursor = 0;
-  const annotated = edits.map((e) => {
+  const annotated = [];
+  for (const e of rawEdits) {
     if (e.type === 'equal') {
-      return { ...e, oldIdx: oldCursor++, newIdx: newCursor++ };
+      const oldIdx = oldCursor++;
+      const newIdx = newCursor++;
+      const oldMissingNl = aLines.length > 0 && oldIdx === aLines.length - 1 && !aHasTrailingNewline;
+      const newMissingNl = bLines.length > 0 && newIdx === bLines.length - 1 && !bHasTrailingNewline;
+      if (!isNewFile && !isDeletedFile && oldMissingNl !== newMissingNl) {
+        annotated.push({ type: 'delete', text: e.text, oldIdx, newIdx: null });
+        annotated.push({ type: 'add', text: e.text, oldIdx: null, newIdx });
+      } else {
+        annotated.push({ ...e, oldIdx, newIdx });
+      }
+    } else if (e.type === 'delete') {
+      annotated.push({ ...e, oldIdx: oldCursor++, newIdx: null });
+    } else {
+      annotated.push({ ...e, oldIdx: null, newIdx: newCursor++ });
     }
-    if (e.type === 'delete') {
-      return { ...e, oldIdx: oldCursor++, newIdx: null };
-    }
-    return { ...e, oldIdx: null, newIdx: newCursor++ };
-  });
+  }
 
   // Group edits into hunks with contextLines
   const hunks = [];
@@ -252,8 +246,8 @@ export function generateUnifiedDiff(filePath, oldContent = '', newContent = '', 
       if (l.type === 'equal' || l.type === 'add') newCount++;
     }
 
-    const oldStart = oldCount === 0 ? 0 : hunk.oldStart;
-    const newStart = newCount === 0 ? 0 : hunk.newStart;
+    const oldStart = oldCount === 0 ? Math.max(0, hunk.oldStart - 1) : hunk.oldStart;
+    const newStart = newCount === 0 ? Math.max(0, hunk.newStart - 1) : hunk.newStart;
     patch += `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@\n`;
 
     for (const l of hunk.lines) {
@@ -261,7 +255,7 @@ export function generateUnifiedDiff(filePath, oldContent = '', newContent = '', 
         patch += ` ${l.text}\n`;
         const isOldLast = aLines.length > 0 && l.oldIdx === aLines.length - 1;
         const isNewLast = bLines.length > 0 && l.newIdx === bLines.length - 1;
-        if ((isOldLast && !aHasTrailingNewline) || (isNewLast && !bHasTrailingNewline)) {
+        if (isOldLast && !aHasTrailingNewline && isNewLast && !bHasTrailingNewline) {
           patch += `\\ No newline at end of file\n`;
         }
       } else if (l.type === 'delete') {

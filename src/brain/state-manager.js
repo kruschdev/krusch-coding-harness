@@ -1,11 +1,99 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { query, withTransaction, pool, isEphemeralMode } from './pool.js';
 import { KruschTestRunner } from '../verify/test-runner.js';
 
 const BENIGN_DIR_FSYNC_CODES = new Set(['EINVAL', 'EBADF', 'EISDIR', 'ENOTSUP', 'EPERM']);
 const inProcessTaskLocks = new Map();
+const taskLockStorage = new AsyncLocalStorage();
+
+function getActiveLockContext() {
+  const ctx = taskLockStorage.getStore();
+  if (!ctx || !ctx.client) return null;
+  return ctx;
+}
+
+async function scopedQuery(text, params, options = {}) {
+  const ctx = getActiveLockContext();
+  if (ctx) {
+    try {
+      return await ctx.client.query(text, params);
+    } catch (err) {
+      if (!options.silent) {
+        console.error(`[krusch:db] Lock-scoped query error: "${String(text).slice(0, 100)}..." -> ${err.message}`);
+      }
+      throw err;
+    }
+  }
+  return await query(text, params, options);
+}
+
+async function scopedWithTransaction(callback) {
+  const ctx = getActiveLockContext();
+  if (!ctx) {
+    return await withTransaction(callback);
+  }
+  const client = ctx.client;
+  if (ctx.txDepth === 0) {
+    ctx.txDepth = 1;
+    try {
+      await client.query('BEGIN');
+      const result = await callback(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rbErr) {
+        ctx.broken = true;
+        console.warn(`[KruschStateManager] Failed to rollback lock-scoped transaction: ${rbErr.message}`);
+      }
+      throw err;
+    } finally {
+      ctx.txDepth = 0;
+    }
+  } else {
+    const spName = `krusch_lock_sp_${ctx.txDepth}`;
+    ctx.txDepth += 1;
+    try {
+      await client.query(`SAVEPOINT ${spName}`);
+      const result = await callback(client);
+      await client.query(`RELEASE SAVEPOINT ${spName}`);
+      return result;
+    } catch (err) {
+      try {
+        await client.query(`ROLLBACK TO SAVEPOINT ${spName}`);
+        await client.query(`RELEASE SAVEPOINT ${spName}`);
+      } catch (rbErr) {
+        ctx.broken = true;
+        console.warn(`[KruschStateManager] Failed to rollback savepoint ${spName}: ${rbErr.message}`);
+      }
+      throw err;
+    } finally {
+      ctx.txDepth -= 1;
+    }
+  }
+}
+
+function assertNotUnexpectedSymlink(targetPath, fsOps = fs, allowSymlink = false) {
+  if (allowSymlink || typeof fsOps.lstatSync !== 'function') return;
+  let lstat = null;
+  try {
+    lstat = fsOps.lstatSync(targetPath, { throwIfNoEntry: false });
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return;
+    throw err;
+  }
+  if (lstat && lstat.isSymbolicLink()) {
+    const err = new Error(
+      `JOURNAL_PATH_ESCAPE: target path '${targetPath}' is a symbolic link and cannot be recovered safely.`
+    );
+    err.code = 'JOURNAL_PATH_ESCAPE';
+    throw err;
+  }
+}
 
 function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -56,6 +144,7 @@ async function withTaskApplyLock(taskId, fn, options = {}) {
 
   let lockClient = null;
   let pgLockHeld = false;
+  const lockCtx = { taskId, client: null, txDepth: 0, broken: false };
   const shouldUsePgLock =
     !isEphemeralMode() &&
     !options?.queryFn &&
@@ -68,6 +157,7 @@ async function withTaskApplyLock(taskId, fn, options = {}) {
         lockClient = await pool.connect();
         await lockClient.query('SELECT pg_advisory_lock($1, $2)', [lockKey1, lockKey2]);
         pgLockHeld = true;
+        lockCtx.client = lockClient;
       } catch (lockErr) {
         if (lockClient) {
           try { lockClient.release(); } catch (_) {}
@@ -78,17 +168,18 @@ async function withTaskApplyLock(taskId, fn, options = {}) {
         }
       }
     }
-    return await fn();
+    return await taskLockStorage.run(lockCtx, fn);
   } finally {
-    if (pgLockHeld && lockClient) {
+    if (pgLockHeld && lockClient && !lockCtx.broken) {
       try {
         await lockClient.query('SELECT pg_advisory_unlock($1, $2)', [lockKey1, lockKey2]);
       } catch (unlockErr) {
+        lockCtx.broken = true;
         console.warn(`[KruschStateManager] Failed releasing advisory lock for task ${taskId}: ${unlockErr.message}`);
       }
     }
     if (lockClient) {
-      try { lockClient.release(); } catch (_) {}
+      try { lockClient.release(lockCtx.broken ? true : undefined); } catch (_) {}
     }
     releaseInProcess();
     if (inProcessTaskLocks.get(taskId) === tail) {
@@ -204,8 +295,7 @@ export function cleanOrphanedTempFiles(fullPath, fsOps = fs, { throwOnIoError = 
   const targetDir = path.dirname(fullPath);
   const baseName = path.basename(fullPath);
   const escapedBase = escapeRegExp(baseName);
-  const atomicRollbackPattern = new RegExp(`^\\.${escapedBase}\\.krusch-atomic-tmp-\\d+-[0-9a-f]{8}$`);
-  const legacyOwnedPattern = new RegExp(`^\\.${escapedBase}\\.krusch-(?:tmp|atomic-tmp)-[A-Za-z0-9]+-[A-Za-z0-9]+$`);
+  const legacyOwnedPattern = new RegExp(`^\\.${escapedBase}\\.krusch-(?:tmp|atomic-tmp)-\\d+-[a-f0-9]+$`);
 
   const ownedSet = new Set();
   if (ownedTempNames) {
@@ -222,7 +312,7 @@ export function cleanOrphanedTempFiles(fullPath, fsOps = fs, { throwOnIoError = 
       const file = typeof entry === 'string' ? entry : entry?.name;
       if (!file) continue;
       const shouldDelete = ownedSet.size > 0
-        ? (ownedSet.has(file) || atomicRollbackPattern.test(file))
+        ? ownedSet.has(file)
         : legacyOwnedPattern.test(file);
       if (shouldDelete) {
         try {
@@ -255,7 +345,11 @@ export function atomicWriteFile(targetPath, content, fsOps = fs, options = {}) {
     ? (options.mode & 0o7777)
     : readFileModeIfExists(targetPath, fsOps);
   const randSuffix = crypto.randomBytes(4).toString('hex');
-  const tempPath = path.resolve(targetDir, `.${path.basename(targetPath)}.krusch-atomic-tmp-${Date.now()}-${randSuffix}`);
+  const tempFileName = `.${path.basename(targetPath)}.krusch-atomic-tmp-${Date.now()}-${randSuffix}`;
+  const tempPath = path.resolve(targetDir, tempFileName);
+  if (typeof options?.onTempCreated === 'function') {
+    options.onTempCreated(tempFileName);
+  }
   const fd = fsOps.openSync(tempPath, 'w');
   try {
     let writeErr = null;
@@ -471,9 +565,10 @@ function validateBasePreimagesForRollback(items) {
   }
 }
 
-function rollbackRenamedDiskItems(items, fsOps) {
+function rollbackRenamedDiskItems(items, fsOps, options = {}) {
   for (const item of items) {
     if (!item.isRenamed) continue;
+    assertNotUnexpectedSymlink(item.fullPath, fsOps, Boolean(item.journalEntry?.wasSymlink));
     const { exists: curExists, content: curContent } = readTextIfExists(item.fullPath, fsOps);
     const curHash = curExists
       ? crypto.createHash('sha256').update(curContent).digest('hex')
@@ -497,11 +592,55 @@ function rollbackRenamedDiskItems(items, fsOps) {
       const mode = typeof item.originalMode === 'number'
         ? item.originalMode
         : (typeof item.journalEntry?.originalMode === 'number' ? item.journalEntry.originalMode : undefined);
-      atomicWriteFile(item.fullPath, item.originalContent ?? '', fsOps, mode !== undefined ? { mode } : undefined);
+      const writeOpts = {
+        ...(mode !== undefined ? { mode } : {}),
+        onTempCreated: (tempFileName) => {
+          if (!item.rollbackTempNames) item.rollbackTempNames = [];
+          item.rollbackTempNames.push(tempFileName);
+          if (item.ownedTempNames instanceof Set) {
+            item.ownedTempNames.add(tempFileName);
+          }
+          if (typeof options?.onTempCreated === 'function') {
+            options.onTempCreated(item, tempFileName);
+          }
+        }
+      };
+      atomicWriteFile(item.fullPath, item.originalContent ?? '', fsOps, writeOpts);
     } else {
       const unlinked = unlinkIfExists(item.fullPath, fsOps);
       if (unlinked) {
         fsyncDirectory(path.dirname(item.fullPath), fsOps);
+      }
+    }
+  }
+}
+
+async function persistRollbackTempNamesToJournals(queryFn, taskId, journalRows, recordedByDiffId) {
+  if (!recordedByDiffId || recordedByDiffId.size === 0) return;
+  for (const jRow of (journalRows || [])) {
+    const entries = parseJournalFiles(jRow.files);
+    let mutated = false;
+    const updatedEntries = entries.map((entry) => {
+      if (!entry || entry.diffId === undefined || entry.diffId === null) return entry;
+      const added = recordedByDiffId.get(Number(entry.diffId));
+      if (!added || added.length === 0) return entry;
+      const existing = Array.isArray(entry.rollbackTempNames) ? entry.rollbackTempNames : [];
+      const merged = Array.from(new Set([...existing, ...added]));
+      mutated = true;
+      return {
+        ...entry,
+        rollbackTempNames: merged,
+        rollbackTempFileName: added[added.length - 1]
+      };
+    });
+    if (mutated) {
+      try {
+        await queryFn(
+          `UPDATE krusch_apply_journal SET files = $1 WHERE id = $2 AND task_id = $3`,
+          [JSON.stringify(updatedEntries), jRow.id, taskId]
+        );
+      } catch (err) {
+        console.warn(`[KruschStateManager] Failed persisting rollback temp names to journal ${jRow.id}: ${err.message}`);
       }
     }
   }
@@ -562,6 +701,13 @@ export class KruschStateManager {
       RETURNING *;
     `;
     return await withTransaction(async (client) => {
+      if (phase === 'ABORTED') {
+        const lockedRes = await client.query('SELECT * FROM krusch_tasks WHERE id = $1 FOR UPDATE', [taskId]);
+        const lockedTask = lockedRes.rows[0];
+        if (lockedTask && lockedTask.phase === 'ABORTED' && currentModel === undefined && metadata === undefined) {
+          return lockedTask;
+        }
+      }
       const res = await client.query(sql, values);
       if (phase === 'COMMITTED') {
         await client.query(
@@ -582,14 +728,14 @@ export class KruschStateManager {
    * Fetch full task with turns, events, and staged diffs.
    */
   static async getTask(taskId) {
-    const taskRes = await query('SELECT * FROM krusch_tasks WHERE id = $1', [taskId]);
+    const taskRes = await scopedQuery('SELECT * FROM krusch_tasks WHERE id = $1', [taskId]);
     if (taskRes.rows.length === 0) return null;
 
     const task = taskRes.rows[0];
-    const turnsRes = await query('SELECT * FROM krusch_turns WHERE task_id = $1 ORDER BY turn_number ASC', [taskId]);
-    const diffsRes = await query('SELECT * FROM krusch_staged_diffs WHERE task_id = $1 ORDER BY id ASC', [taskId]);
-    const approvalsRes = await query('SELECT * FROM krusch_approvals WHERE task_id = $1 ORDER BY id ASC', [taskId]);
-    const verifRes = await query('SELECT * FROM krusch_verification_runs WHERE task_id = $1 ORDER BY id DESC, created_at DESC', [taskId]);
+    const turnsRes = await scopedQuery('SELECT * FROM krusch_turns WHERE task_id = $1 ORDER BY turn_number ASC', [taskId]);
+    const diffsRes = await scopedQuery('SELECT * FROM krusch_staged_diffs WHERE task_id = $1 ORDER BY id ASC', [taskId]);
+    const approvalsRes = await scopedQuery('SELECT * FROM krusch_approvals WHERE task_id = $1 ORDER BY id ASC', [taskId]);
+    const verifRes = await scopedQuery('SELECT * FROM krusch_verification_runs WHERE task_id = $1 ORDER BY id DESC, created_at DESC', [taskId]);
 
     return {
       ...task,
@@ -745,42 +891,28 @@ export class KruschStateManager {
           (existing.sha256_hash !== undefined && existing.sha256_hash !== hash) ||
           (existing.original_sha256 !== undefined && (existing.original_sha256 ?? null) !== (originalHash ?? null));
         if (contentChanged) {
-          let latestVerifId = null;
-          let spActive = false;
-          try {
-            await runQuery('SAVEPOINT krusch_diff_restaged_sp');
-            spActive = true;
-            const verifRes = await runQuery(
-              `SELECT id FROM krusch_verification_runs WHERE task_id = $1 ORDER BY id DESC, created_at DESC LIMIT 1`,
-              [taskId]
-            );
-            latestVerifId = verifRes.rows?.[0]?.id ?? null;
-            await runQuery(
-              `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
-               VALUES ($1, NULL, 'diff_restaged', $2, NOW())`,
-              [
-                taskId,
-                sanitizePgJsonb({
-                  diffId: existing.id,
-                  filePath: canonicalFilePath,
-                  previousSha256: existing.sha256_hash || null,
-                  newSha256: hash,
-                  previousOriginalSha256: existing.original_sha256 ?? null,
-                  newOriginalSha256: originalHash ?? null,
-                  latestVerificationRunId: latestVerifId
-                })
-              ]
-            );
-            await runQuery('RELEASE SAVEPOINT krusch_diff_restaged_sp');
-            spActive = false;
-          } catch (_restageErr) {
-            if (spActive) {
-              try {
-                await runQuery('ROLLBACK TO SAVEPOINT krusch_diff_restaged_sp');
-                await runQuery('RELEASE SAVEPOINT krusch_diff_restaged_sp');
-              } catch (_spErr) {}
-            }
-          }
+          // Transactional verification invalidation: MUST succeed or roll back the stageDiff UPDATE.
+          const verifRes = await runQuery(
+            `SELECT id FROM krusch_verification_runs WHERE task_id = $1 ORDER BY id DESC, created_at DESC LIMIT 1`,
+            [taskId]
+          );
+          const latestVerifId = verifRes.rows?.[0]?.id ?? null;
+          await runQuery(
+            `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
+             VALUES ($1, NULL, 'diff_restaged', $2, NOW())`,
+            [
+              taskId,
+              sanitizePgJsonb({
+                diffId: existing.id,
+                filePath: canonicalFilePath,
+                previousSha256: existing.sha256_hash || null,
+                newSha256: hash,
+                previousOriginalSha256: existing.original_sha256 ?? null,
+                newOriginalSha256: originalHash ?? null,
+                latestVerificationRunId: latestVerifId
+              })
+            ]
+          );
         }
         return res.rows[0];
       } else if (isExpired) {
@@ -990,8 +1122,8 @@ export class KruschStateManager {
    */
   static async recoverInFlightApplies(projectPath = null, options = {}) {
     const fsOps = options?.fsOps || fs;
-    const queryFn = options?.queryFn || query;
-    const withTxFn = options?.withTransactionFn || withTransaction;
+    const queryFn = options?.queryFn || scopedQuery;
+    const withTxFn = options?.withTransactionFn || scopedWithTransaction;
     const taskFilter = options?.taskId || null;
 
     const canonicalFilter = projectPath ? canonicalizePaths(projectPath, '.').projectPath : null;
@@ -1070,6 +1202,20 @@ export class KruschStateManager {
                   }
                   ownedTempNamesByDiffId.get(idNum).add(entry.tempFileName);
                 }
+                if (entry.rollbackTempFileName) {
+                  if (!ownedTempNamesByDiffId.has(idNum)) {
+                    ownedTempNamesByDiffId.set(idNum, new Set());
+                  }
+                  ownedTempNamesByDiffId.get(idNum).add(entry.rollbackTempFileName);
+                }
+                if (Array.isArray(entry.rollbackTempNames)) {
+                  if (!ownedTempNamesByDiffId.has(idNum)) {
+                    ownedTempNamesByDiffId.set(idNum, new Set());
+                  }
+                  for (const rbName of entry.rollbackTempNames) {
+                    if (rbName) ownedTempNamesByDiffId.get(idNum).add(rbName);
+                  }
+                }
                 if (!seenDiffIds.has(idNum)) {
                   missingDiffIds.add(idNum);
                 }
@@ -1121,11 +1267,34 @@ export class KruschStateManager {
             // Recanonicalize target paths strictly against authoritative diff.project_path
             const canonicalTarget = canonicalizePaths(diff.project_path, diff.file_path);
             const authoritativeFullPath = path.resolve(canonicalTarget.projectPath, canonicalTarget.filePath);
+            const lexicalTargetPath = path.isAbsolute(diff.file_path)
+              ? path.resolve(diff.file_path)
+              : path.resolve(canonicalTarget.projectPath, diff.file_path);
+
+            // Guard against target becoming a symlink after stage/apply
+            assertNotUnexpectedSymlink(lexicalTargetPath, fsOps, Boolean(journalEntry?.wasSymlink));
+            if (lexicalTargetPath.split(path.sep).join('/') !== authoritativeFullPath.split(path.sep).join('/') && !journalEntry?.wasSymlink) {
+              const escErr = new Error(
+                `JOURNAL_PATH_ESCAPE: target path '${lexicalTargetPath}' changed identity to '${authoritativeFullPath}'.`
+              );
+              escErr.code = 'JOURNAL_PATH_ESCAPE';
+              throw escErr;
+            }
 
             if (journalEntry?.fullPath) {
-              const canonicalJournal = canonicalizePaths(canonicalTarget.projectPath, journalEntry.fullPath);
-              const journalFullPath = path.resolve(canonicalJournal.projectPath, canonicalJournal.filePath);
-              if (journalFullPath !== authoritativeFullPath) {
+              // Compare lexically/directly against the originally journaled fullPath without re-running realpathSync
+              const journalFullPath = path.resolve(String(journalEntry.fullPath));
+              const relJournal = path.relative(canonicalTarget.projectPath, journalFullPath);
+              if (relJournal.startsWith('..') || path.isAbsolute(relJournal)) {
+                const escErr = new Error(
+                  `JOURNAL_PATH_ESCAPE: journal fullPath '${journalEntry.fullPath}' traverses outside project root '${canonicalTarget.projectPath}'.`
+                );
+                escErr.code = 'JOURNAL_PATH_ESCAPE';
+                throw escErr;
+              }
+              const normalizedJournalFullPath = journalFullPath.split(path.sep).join('/');
+              const normalizedAuthoritative = authoritativeFullPath.split(path.sep).join('/');
+              if (normalizedJournalFullPath !== normalizedAuthoritative) {
                 const escErr = new Error(
                   `JOURNAL_PATH_ESCAPE: journal fullPath '${journalEntry.fullPath}' does not match authoritative diff path '${authoritativeFullPath}'.`
                 );
@@ -1218,9 +1387,17 @@ export class KruschStateManager {
           // First roll back any verified renamed files so partial renames are never stranded,
           // while preserving drifted files untouched and marking them REJECTED.
           validateBasePreimagesForRollback(inspected);
+          const recordedRollbackTemps = new Map();
+          const onRollbackTemp = (item, tempFileName) => {
+            if (!recordedRollbackTemps.has(item.diff.id)) {
+              recordedRollbackTemps.set(item.diff.id, []);
+            }
+            recordedRollbackTemps.get(item.diff.id).push(tempFileName);
+          };
           try {
-            rollbackRenamedDiskItems(inspected, fsOps);
+            rollbackRenamedDiskItems(inspected, fsOps, { onTempCreated: onRollbackTemp });
           } catch (ioErr) {
+            await persistRollbackTempNamesToJournals(queryFn, taskId, taskJournalRes.rows, recordedRollbackTemps);
             try {
               await queryFn(
                 `UPDATE krusch_apply_journal SET error_message = $1 WHERE task_id = $2 AND state = 'APPLYING'`,
@@ -1295,11 +1472,71 @@ export class KruschStateManager {
           });
           return batchRecovered;
         } else if (allRenamed) {
-          // Case 1: Complete rename across all files in the batch
+          // Case 1: Complete rename across all files in the batch.
+          // Lock rows FOR UPDATE and revalidate hashes + recomputed staged_content SHA-256 before promoting.
           const batchRecovered = [];
+          let validationMismatch = null;
           await withTxFn(async (client) => {
+            const ids = inspected.map(i => i.diff.id);
+            const lockedRes = await client.query(
+              `SELECT id, status, sha256_hash, original_sha256, staged_content, file_path
+               FROM krusch_staged_diffs
+               WHERE id = ANY($1::int[]) AND task_id = $2
+               ORDER BY id ASC
+               FOR UPDATE`,
+              [ids, taskId]
+            );
+            const lockedById = new Map((lockedRes.rows || []).map(r => [r.id, r]));
+
             for (const item of inspected) {
-              await client.query(`UPDATE krusch_staged_diffs SET status = 'APPLIED', applied_at = NOW() WHERE id = $1`, [item.diff.id]);
+              const locked = lockedById.get(item.diff.id);
+              if (!locked) {
+                validationMismatch = `RECOVERY_ROW_MISSING: diff ${item.diff.id} ('${item.diff.file_path}') disappeared before APPLIED promotion.`;
+                break;
+              }
+              const allowedStatuses = item.journalEntry
+                ? ['APPLYING', 'PENDING', 'APPLIED']
+                : ['APPLYING'];
+              if (!allowedStatuses.includes(locked.status)) {
+                validationMismatch = `RECOVERY_STATUS_MISMATCH: diff ${item.diff.id} ('${item.diff.file_path}') is '${locked.status}' (expected ${allowedStatuses.join(' or ')}).`;
+                break;
+              }
+              const recomputedStagedHash = crypto.createHash('sha256').update(locked.staged_content ?? '').digest('hex');
+              if (recomputedStagedHash !== item.stagedHash) {
+                validationMismatch = `RECOVERY_HASH_MISMATCH: recomputed staged_content SHA-256 (${recomputedStagedHash}) does not match journal/expected stagedHash (${item.stagedHash}) for diff ${item.diff.id} ('${item.diff.file_path}').`;
+                break;
+              }
+              if (locked.sha256_hash !== item.stagedHash) {
+                validationMismatch = `RECOVERY_HASH_MISMATCH: DB sha256_hash (${locked.sha256_hash}) does not match journal/expected stagedHash (${item.stagedHash}) for diff ${item.diff.id} ('${item.diff.file_path}').`;
+                break;
+              }
+              if ((locked.original_sha256 ?? null) !== (item.originalHash ?? null)) {
+                validationMismatch = `RECOVERY_BASE_HASH_MISMATCH: DB original_sha256 (${locked.original_sha256 ?? 'null'}) does not match journal/expected originalHash (${item.originalHash ?? 'null'}) for diff ${item.diff.id} ('${item.diff.file_path}').`;
+                break;
+              }
+            }
+
+            if (validationMismatch) {
+              await client.query(
+                `UPDATE krusch_apply_journal SET error_message = $1 WHERE task_id = $2 AND state = 'APPLYING'`,
+                [validationMismatch, taskId]
+              );
+              await client.query(
+                `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
+                 VALUES ($1, NULL, 'recovery_deferred_integrity_error', $2, NOW())`,
+                [taskId, sanitizePgJsonb({ error: validationMismatch, diffIds: ids })]
+              );
+              return;
+            }
+
+            for (const item of inspected) {
+              const locked = lockedById.get(item.diff.id);
+              if (locked.status !== 'APPLIED') {
+                await client.query(
+                  `UPDATE krusch_staged_diffs SET status = 'APPLIED', applied_at = NOW() WHERE id = $1 AND task_id = $2 AND status IN ('APPLYING', 'PENDING')`,
+                  [item.diff.id, taskId]
+                );
+              }
               await client.query(
                 `INSERT INTO krusch_events (task_id, turn_id, event_type, payload, created_at)
                  VALUES ($1, NULL, 'recovery_performed', $2, NOW())`,
@@ -1317,6 +1554,19 @@ export class KruschStateManager {
               [taskId]
             );
           });
+
+          if (validationMismatch) {
+            if (options?.strict === true) {
+              const err = new Error(validationMismatch);
+              err.code = 'RECOVERY_INTEGRITY_MISMATCH';
+              throw err;
+            }
+            return [{
+              taskId,
+              outcome: 'RECOVERY_DEFERRED_INTEGRITY_ERROR',
+              error: validationMismatch
+            }];
+          }
           return batchRecovered;
         } else if (allUntouched) {
           // Case 2: No rename occurred across all files in the batch
@@ -1348,9 +1598,17 @@ export class KruschStateManager {
           validateBasePreimagesForRollback(inspected);
 
           // 2. Perform ALL physical disk rollbacks before touching DB status.
+          const recordedRollbackTemps = new Map();
+          const onRollbackTemp = (item, tempFileName) => {
+            if (!recordedRollbackTemps.has(item.diff.id)) {
+              recordedRollbackTemps.set(item.diff.id, []);
+            }
+            recordedRollbackTemps.get(item.diff.id).push(tempFileName);
+          };
           try {
-            rollbackRenamedDiskItems(inspected, fsOps);
+            rollbackRenamedDiskItems(inspected, fsOps, { onTempCreated: onRollbackTemp });
           } catch (ioErr) {
+            await persistRollbackTempNamesToJournals(queryFn, taskId, taskJournalRes.rows, recordedRollbackTemps);
             // 3. Compound I/O fault during disk rollback: preserve APPLYING state so next recovery heals remaining files!
             try {
               await queryFn(
@@ -1427,8 +1685,8 @@ export class KruschStateManager {
   static async applyDiffBatch(taskId, diffIds = null, projectPath = null, options = {}) {
     return await withTaskApplyLock(taskId, async () => {
       const fsOps = options?.fsOps || fs;
-      const queryFn = options?.queryFn || query;
-      const withTxFn = options?.withTransactionFn || withTransaction;
+      const queryFn = options?.queryFn || scopedQuery;
+      const withTxFn = options?.withTransactionFn || scopedWithTransaction;
 
       const task = await KruschStateManager.getTask(taskId);
       if (!task) throw new Error(`Task '${taskId}' not found.`);
@@ -1720,10 +1978,11 @@ export class KruschStateManager {
         originalMode: f.originalMode,
         diskExisted: Boolean(f.diskExisted),
         fullPath: f.fullPath,
-        tempFileName: f.tempFileName
+        tempFileName: f.tempFileName,
+        wasSymlink: false
       }));
 
-      const withJournalTxFn = options?.withJournalTransactionFn || withTransaction;
+      const withJournalTxFn = options?.withJournalTransactionFn || scopedWithTransaction;
       let journalId;
       try {
         await withJournalTxFn(async (client) => {
@@ -1860,8 +2119,10 @@ export class KruschStateManager {
         }
       } catch (renameErr) {
         const rollbackErrors = [];
+        const recordedRollbackTemps = new Map();
         for (const item of renamedSoFar) {
           try {
+            assertNotUnexpectedSymlink(item.fullPath, fsOps, false);
             // Verify current disk hash matches stagedHash before restoring preimage or unlinking
             const { exists: curExists, content: curContent } = readTextIfExists(item.fullPath, fsOps);
             const curHash = curExists
@@ -1887,7 +2148,15 @@ export class KruschStateManager {
                 item.fullPath,
                 item.originalContent ?? '',
                 fsOps,
-                typeof item.originalMode === 'number' ? { mode: item.originalMode } : undefined
+                {
+                  ...(typeof item.originalMode === 'number' ? { mode: item.originalMode } : {}),
+                  onTempCreated: (tempFileName) => {
+                    if (!recordedRollbackTemps.has(item.diff.id)) {
+                      recordedRollbackTemps.set(item.diff.id, []);
+                    }
+                    recordedRollbackTemps.get(item.diff.id).push(tempFileName);
+                  }
+                }
               );
             } else {
               const unlinked = unlinkIfExists(item.fullPath, fsOps);
@@ -1923,6 +2192,14 @@ export class KruschStateManager {
         if (rollbackErrors.length > 0) {
           // Case 4B: Compound failure during rollback!
           // Preserve APPLYING status in both krusch_staged_diffs and krusch_apply_journal so recovery heals torn disk state.
+          if (journalId && recordedRollbackTemps.size > 0) {
+            await persistRollbackTempNamesToJournals(
+              queryFn,
+              taskId,
+              [{ id: journalId, files: journalPayload }],
+              recordedRollbackTemps
+            );
+          }
           const rollbackSummary = rollbackErrors.map(e => `${e.filePath}:${e.error}`).join(', ');
           const compoundMessage = `COMPOUND_ROLLBACK_FAILED: primary=${renameErr.message}; rollback=${rollbackSummary}`;
           if (journalId) {
@@ -2288,7 +2565,7 @@ export class KruschStateManager {
       ORDER BY id DESC, created_at DESC
       LIMIT 1;
     `;
-    const res = client ? await client.query(sql, [taskId]) : await query(sql, [taskId]);
+    const res = client ? await client.query(sql, [taskId]) : await scopedQuery(sql, [taskId]);
     return res.rows[0] || null;
   }
 
@@ -2379,6 +2656,16 @@ export class KruschStateManager {
    */
   static async _executeTransitionInsideTransaction(client, task, targetPhase, allowedSourcePhases = [], guardValidator = null, metadata = {}) {
     const currentPhase = task.phase;
+
+    // Idempotent terminal abort: ABORTED -> ABORTED succeeds cleanly under the FOR UPDATE row lock
+    if (currentPhase === 'ABORTED' && targetPhase === 'ABORTED') {
+      return {
+        from: 'ABORTED',
+        to: 'ABORTED',
+        idempotent: true,
+        task
+      };
+    }
 
     // Validate allowed transitions from the authoritative DB phase
     if (allowedSourcePhases.length > 0 && !allowedSourcePhases.includes(currentPhase)) {
@@ -2578,10 +2865,13 @@ export class KruschStateManager {
         }
       }
 
-      // Reset phase revisits and transition under the row lock
+      // Reset phase revisits and verifyFailureRevisits and transition under the row lock
       await client.query(
         `UPDATE krusch_tasks
-         SET phase = $1, phase_revisits = 0, metadata = metadata || $2::jsonb, updated_at = NOW()
+         SET phase = $1,
+             phase_revisits = 0,
+             metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{verifyFailureRevisits}', '0'::jsonb, true) || $2::jsonb,
+             updated_at = NOW()
          WHERE id = $3`,
         [fromPhase, sanitizePgJsonb({ retryReason: reason, retriedBy: 'operator', retriedAt: new Date().toISOString() }), taskId]
       );

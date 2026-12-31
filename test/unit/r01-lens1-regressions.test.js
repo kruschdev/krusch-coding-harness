@@ -29,15 +29,19 @@ test('R01-L1 #4: cleanOrphanedTempFiles never deletes unrelated user files and h
       fs.writeFileSync(f, 'data', 'utf8');
     }
 
-    // With explicit journaled ownedTempNames, only owned temp + exact atomic rollback temp are removed
+    // With explicit journaled ownedTempNames, ONLY explicitly owned files are removed (no pattern fallback)
     cleanOrphanedTempFiles(target, fs, { ownedTempNames: [path.basename(ownedTemp)] });
     assert.equal(fs.existsSync(ownedTemp), false);
-    assert.equal(fs.existsSync(atomicRollbackTemp), false);
+    assert.equal(fs.existsSync(atomicRollbackTemp), true, 'unowned atomic rollback temp must remain when ownership set is present');
     assert.equal(fs.existsSync(otherTaskTemp), true, 'unowned temp file must remain untouched');
     assert.equal(fs.existsSync(unrelatedNotes), true, 'unrelated notes backup must remain untouched');
     assert.equal(fs.existsSync(unrelatedShort), true, 'unrelated short tmp file must remain untouched');
 
-    // Legacy fallback (no ownedTempNames) cleans strict timestamp+suffix grammar but still skips unrelated files
+    // Explicitly listing a rollback temp filename in ownedTempNames removes it
+    cleanOrphanedTempFiles(target, fs, { ownedTempNames: [path.basename(atomicRollbackTemp)] });
+    assert.equal(fs.existsSync(atomicRollbackTemp), false);
+
+    // Legacy fallback (no ownedTempNames) cleans strict timestamp+hex grammar but still skips unrelated files
     cleanOrphanedTempFiles(target, fs);
     assert.equal(fs.existsSync(otherTaskTemp), false);
     assert.equal(fs.existsSync(unrelatedNotes), true);

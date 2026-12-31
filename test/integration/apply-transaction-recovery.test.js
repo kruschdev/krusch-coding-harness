@@ -264,7 +264,7 @@ test('Transaction Recovery Fixture 4: Partial batch crash -> Renamed file rolled
   // 2. File A was renamed on disk to stagedA
   fs.writeFileSync(path.join(testDir, 'src/fileA.js'), stagedA, 'utf-8');
   // 3. File B was NOT renamed on disk (still baseB), but sibling temp file exists
-  const tempPathB = path.join(testDir, 'src/.fileB.js.krusch-tmp-crash-123');
+  const tempPathB = path.join(testDir, 'src/.fileB.js.krusch-tmp-1700000000000-0123abcd');
   fs.writeFileSync(tempPathB, stagedB, 'utf-8');
 
   // Verify pre-recovery inconsistent disk state
@@ -453,7 +453,7 @@ test('Transaction Recovery Fixture: Crash during rollback is idempotent and comp
 
   // Simulate second crash DURING rollback of rollA:
   // An atomic rollback temp file was written to disk, but process crashed before atomic rename!
-  const rollbackTempPath = path.join(testDir, 'src/.rollA.js.krusch-atomic-tmp-interrupted-1234');
+  const rollbackTempPath = path.join(testDir, 'src/.rollA.js.krusch-atomic-tmp-1700000000001-deadbeef');
   fs.writeFileSync(rollbackTempPath, baseA, 'utf-8');
 
   // Verify pre-recovery state

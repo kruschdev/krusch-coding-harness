@@ -19,6 +19,13 @@ const MODEL_PRICING = {
   'mock/deterministic': { prompt: 0.0, completion: 0.0 }
 };
 
+function normalizeIsoTimestamp(val) {
+  if (val instanceof Date) {
+    return Number.isNaN(val.getTime()) ? null : val.toISOString();
+  }
+  return val ? String(val) : null;
+}
+
 export class KruschTelemetry {
   /**
    * Calculate cost estimate in USD based on model pricing table (including 95% implicit cache discount for Gemini 4 Argon).
@@ -57,7 +64,7 @@ export class KruschTelemetry {
       parentSpanId: null,
       name: `task:${task.phase}`,
       kind: 'SERVER',
-      startTime: task.created_at,
+      startTime: normalizeIsoTimestamp(task.created_at),
       attributes: {
         'krusch.task_id': task.id,
         'krusch.goal': task.goal,
@@ -92,7 +99,7 @@ export class KruschTelemetry {
           parentSpanId: rootSpanId,
           name: `model_turn:${turn.turn_number}`,
           kind: 'CLIENT',
-          startTime: turn.created_at,
+          startTime: normalizeIsoTimestamp(turn.created_at),
           durationMs: turn.latency_ms || 0,
           attributes: {
             'llm.model': turn.model_id,
@@ -115,7 +122,7 @@ export class KruschTelemetry {
           parentSpanId: rootSpanId,
           name: 'verification_sandbox',
           kind: 'INTERNAL',
-          startTime: v.created_at,
+          startTime: normalizeIsoTimestamp(v.created_at),
           durationMs: v.duration_ms || 0,
           attributes: {
             'verify.command': v.command,
@@ -139,13 +146,13 @@ export class KruschTelemetry {
           parentSpanId: rootSpanId,
           name: `staged_diff:${d.file_path}`,
           kind: 'INTERNAL',
-          startTime: d.created_at,
+          startTime: normalizeIsoTimestamp(d.created_at),
           attributes: {
             'diff.file_path': d.file_path,
             'diff.status': d.status,
             'diff.sha256': d.sha256_hash,
             'diff.original_sha256': d.original_sha256,
-            'diff.applied_at': d.applied_at
+            'diff.applied_at': normalizeIsoTimestamp(d.applied_at)
           }
         });
       }
@@ -161,11 +168,11 @@ export class KruschTelemetry {
           parentSpanId: rootSpanId,
           name: `apply_journal:${j.id}`,
           kind: 'INTERNAL',
-          startTime: j.created_at,
+          startTime: normalizeIsoTimestamp(j.created_at),
           attributes: {
             'journal.id': j.id,
             'journal.state': j.state,
-            'journal.completed_at': j.completed_at,
+            'journal.completed_at': normalizeIsoTimestamp(j.completed_at),
             'journal.error': j.error_message || null
           }
         });

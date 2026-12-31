@@ -14,6 +14,29 @@ function sha256(str) {
   return crypto.createHash('sha256').update(str).digest('hex');
 }
 
+async function cleanupTestTasks(taskIds) {
+  const ids = Array.isArray(taskIds) ? taskIds.filter(Boolean) : [taskIds].filter(Boolean);
+  for (const id of ids) {
+    try {
+      await query(`DELETE FROM krusch_apply_journal WHERE task_id = $1`, [id], { silent: true });
+    } catch (_) {}
+    try {
+      await query(
+        `UPDATE krusch_staged_diffs SET status = 'REJECTED' WHERE task_id = $1 AND status IN ('PENDING', 'APPLYING', 'APPLIED')`,
+        [id],
+        { silent: true }
+      );
+    } catch (_) {}
+    try {
+      await query(
+        `UPDATE krusch_tasks SET phase = 'ABORTED' WHERE id = $1 AND phase NOT IN ('COMMITTED', 'ABORTED')`,
+        [id],
+        { silent: true }
+      );
+    } catch (_) {}
+  }
+}
+
 test('R01-L1 #1: stageDiff and applyDiffBatch enforce canonical project_path equality', async () => {
   const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r01-projA-'));
   const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-r01-projB-'));
@@ -62,6 +85,7 @@ test('R01-L1 #1: stageDiff and applyDiffBatch enforce canonical project_path equ
 
     await KruschStateManager.abortTask(taskId, 'cleanup');
   } finally {
+    await cleanupTestTasks(taskId);
     fs.rmSync(dirA, { recursive: true, force: true });
     fs.rmSync(dirB, { recursive: true, force: true });
   }
@@ -179,6 +203,7 @@ test('R01-L1 #3: applyDiffBatch failure rollback leaves externally-edited files 
     assert.equal(fs.readFileSync(fileA, 'utf8'), externalEdit, 'externally edited file must NOT be overwritten');
     assert.equal(fs.readFileSync(fileB, 'utf8'), 'baseB\n');
   } finally {
+    await cleanupTestTasks(taskId);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -252,6 +277,7 @@ test('R01-L1 #4 & #12: journal records tempFileName; recovery rejects path escap
     assert.equal(readAttemptedOnOutside, false, 'must never read escaped journal path');
     assert.equal(fs.readFileSync(outsideFile, 'utf8'), 'SECRET\n');
   } finally {
+    await cleanupTestTasks(taskId);
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(outsideDir, { recursive: true, force: true });
   }
@@ -313,6 +339,9 @@ test('R01-L1 #5, #23, #24, #25: context scoping, authoritative task path validat
     const snapRows = await query(`SELECT COUNT(*)::int AS cnt FROM krusch_task_symbols WHERE task_id = $1`, [taskId]);
     assert.equal(snapRows.rows[0].cnt, 1, 'repeated snapshotTaskSymbols must not duplicate rows');
   } finally {
+    await cleanupTestTasks(taskId);
+    try { await query(`DELETE FROM krusch_code_symbols WHERE project_path = ANY($1::text[])`, [[fs.realpathSync(dir1), fs.realpathSync(dir2), dir1, dir2]], { silent: true }); } catch (_) {}
+    try { await query(`DELETE FROM krusch_memories WHERE project_path = ANY($1::text[])`, [[fs.realpathSync(dir1), fs.realpathSync(dir2), dir1, dir2]], { silent: true }); } catch (_) {}
     fs.rmSync(dir1, { recursive: true, force: true });
     fs.rmSync(dir2, { recursive: true, force: true });
   }
@@ -424,6 +453,7 @@ test('R01-L1 #9: stageDiff refuses to reclaim expired APPLYING leases', async ()
     const check = await query(`SELECT status FROM krusch_staged_diffs WHERE id = $1`, [d1.id]);
     assert.equal(check.rows[0].status, 'APPLYING');
   } finally {
+    await cleanupTestTasks([t1, t2]);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -480,6 +510,7 @@ test('R01-L1 #10 & #11: recoverInFlightApplies Case 3 rolls back renamed peers o
     const aborted = await KruschStateManager.abortTask(taskId, 'operator abort with in-flight apply');
     assert.equal(aborted.status, 'ABORTED');
   } finally {
+    await cleanupTestTasks(taskId);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -592,6 +623,7 @@ test('R01-L1 #13, #14, #15, #16, #17, #18, #20: lifecycle guards, corruption che
       (err) => err.code === 'TERMINAL_STATE_IMMUTABLE'
     );
   } finally {
+    await cleanupTestTasks([tCommit, tAbort, tOther]);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -632,6 +664,7 @@ test('R01-L1 #8: concurrent applyDiffBatch and recoverInFlightApplies serialize 
     assert.equal(fs.readFileSync(fPath, 'utf8'), 'applied\n');
     await KruschStateManager.updateTask(taskId, { phase: HARNESS_PHASES.COMMITTED });
   } finally {
+    await cleanupTestTasks(taskId);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -1,7 +1,164 @@
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { query, withTransaction } from './pool.js';
 import { canonicalizePaths } from './state-manager.js';
+
+function resolveCanonicalProjectRoot(projectPath) {
+  const input = projectPath || process.cwd();
+  try {
+    return canonicalizePaths(input, '.').projectPath;
+  } catch {
+    return path.resolve(input).split(path.sep).join('/');
+  }
+}
+
+function deriveAdvisoryLockKeys(namespace, scopeA, scopeB) {
+  const digest = crypto
+    .createHash('sha256')
+    .update(`${namespace}:${String(scopeA)}:${String(scopeB)}`)
+    .digest();
+  return [digest.readInt32BE(0), digest.readInt32BE(4)];
+}
+
+async function acquireAdvisoryXactLock(client, namespace, scopeA, scopeB) {
+  const [key1, key2] = deriveAdvisoryLockKeys(namespace, scopeA, scopeB);
+  let spActive = false;
+  try {
+    await client.query('SAVEPOINT krusch_sym_xact_lock_sp');
+    spActive = true;
+    await client.query('SELECT pg_advisory_xact_lock($1, $2)', [key1, key2]);
+    await client.query('RELEASE SAVEPOINT krusch_sym_xact_lock_sp');
+    spActive = false;
+  } catch (err) {
+    if (spActive) {
+      try {
+        await client.query('ROLLBACK TO SAVEPOINT krusch_sym_xact_lock_sp');
+        await client.query('RELEASE SAVEPOINT krusch_sym_xact_lock_sp');
+      } catch (_) {}
+    }
+    if (err?.code === '42883') {
+      return;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Scan JS/TS lines with lightweight lexical state (string, template literal, and comment-aware)
+ * returning brace depth and comment/template status at the start of each line.
+ */
+function scanJsLineLexicalStates(lines) {
+  const states = [];
+  let braceDepth = 0;
+  let inBlockComment = false;
+  let inSingleQuote = false;
+  let inDoubleQuote = false;
+  let inTemplate = false;
+  const templateStack = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    states.push({
+      braceDepth,
+      inBlockComment,
+      inTemplateText: inTemplate,
+      inString: inSingleQuote || inDoubleQuote
+    });
+
+    let escaped = false;
+    for (let j = 0; j < line.length; j++) {
+      const ch = line[j];
+      const next = j + 1 < line.length ? line[j + 1] : '';
+
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') {
+          inBlockComment = false;
+          j++;
+        }
+        continue;
+      }
+
+      if (inSingleQuote) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === "'") {
+          inSingleQuote = false;
+        }
+        continue;
+      }
+
+      if (inDoubleQuote) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inDoubleQuote = false;
+        }
+        continue;
+      }
+
+      if (inTemplate) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '`') {
+          inTemplate = false;
+        } else if (ch === '$' && next === '{') {
+          templateStack.push(braceDepth);
+          braceDepth++;
+          inTemplate = false;
+          j++;
+        }
+        continue;
+      }
+
+      // Normal code or template expression
+      if (ch === '/' && next === '/') {
+        break;
+      }
+      if (ch === '/' && next === '*') {
+        inBlockComment = true;
+        j++;
+        continue;
+      }
+      if (ch === "'") {
+        inSingleQuote = true;
+        continue;
+      }
+      if (ch === '"') {
+        inDoubleQuote = true;
+        continue;
+      }
+      if (ch === '`') {
+        inTemplate = true;
+        continue;
+      }
+      if (ch === '{') {
+        braceDepth++;
+      } else if (ch === '}') {
+        if (templateStack.length > 0 && braceDepth - 1 === templateStack[templateStack.length - 1]) {
+          templateStack.pop();
+          braceDepth--;
+          inTemplate = true;
+        } else {
+          braceDepth = Math.max(0, braceDepth - 1);
+        }
+      }
+    }
+
+    if (!escaped) {
+      inSingleQuote = false;
+      inDoubleQuote = false;
+    }
+  }
+
+  return states;
+}
 
 /**
  * Krusch AST and Structural Symbol Indexer
@@ -13,17 +170,26 @@ export class KruschSymbolIndexer {
    * Index symbols across a project or specific file set into krusch_code_symbols.
    */
   static async indexProject(projectPath, options = {}) {
-    const resolvedRoot = path.resolve(projectPath || process.cwd());
+    const resolvedRoot = resolveCanonicalProjectRoot(projectPath);
     const maxFiles = options.maxFiles || 150;
     const targetFiles = options.files || KruschSymbolIndexer.discoverSourceFiles(resolvedRoot, maxFiles);
 
     let indexedCount = 0;
     let failedCount = 0;
     for (const filePath of targetFiles) {
-      const fullPath = path.isAbsolute(filePath)
-        ? path.resolve(filePath)
-        : path.resolve(resolvedRoot, filePath);
-      const relPath = path.relative(resolvedRoot, fullPath).replace(/\\/g, '/');
+      let fullPath;
+      let relPath;
+      try {
+        const canonicalFile = canonicalizePaths(resolvedRoot, filePath);
+        relPath = canonicalFile.filePath;
+        fullPath = path.resolve(canonicalFile.projectPath, relPath);
+      } catch (err) {
+        failedCount++;
+        if (process.env.KRUSCH_DEBUG) {
+          console.warn(`[KruschSymbolIndexer] Skipping out-of-root file '${filePath}':`, err.message);
+        }
+        continue;
+      }
 
       const extraction = KruschSymbolIndexer._extractSymbolsWithStatus(fullPath, relPath, resolvedRoot);
       if (!extraction.ok) {
@@ -34,6 +200,7 @@ export class KruschSymbolIndexer {
       const symbols = extraction.symbols;
       try {
         await withTransaction(async (client) => {
+          await acquireAdvisoryXactLock(client, 'krusch:code_symbols', resolvedRoot, relPath);
           await client.query(
             `DELETE FROM krusch_code_symbols WHERE project_path = $1 AND file_path = $2`,
             [resolvedRoot, relPath]
@@ -78,21 +245,18 @@ export class KruschSymbolIndexer {
   static async snapshotTaskSymbols(taskId, projectPath, filePaths = []) {
     if (!filePaths || filePaths.length === 0) return 0;
 
-    let authoritativeRoot = projectPath || process.cwd();
-    try {
-      const taskRes = await query(
-        'SELECT project_path FROM krusch_tasks WHERE id = $1',
-        [taskId],
-        { silent: true }
-      );
-      if (taskRes?.rows?.[0]?.project_path) {
-        authoritativeRoot = taskRes.rows[0].project_path;
-      }
-    } catch (err) {
-      if (process.env.KRUSCH_DEBUG) {
-        console.warn(`[KruschSymbolIndexer] Could not resolve task project_path for ${taskId}:`, err.message);
-      }
+    const taskRes = await query(
+      'SELECT project_path FROM krusch_tasks WHERE id = $1',
+      [taskId],
+      { silent: true }
+    );
+    const taskProjectPath = taskRes?.rows?.[0]?.project_path;
+    if (!taskProjectPath) {
+      const err = new Error(`TASK_NOT_FOUND: Cannot resolve authoritative project_path for task '${taskId}'.`);
+      err.code = 'TASK_NOT_FOUND';
+      throw err;
     }
+    const authoritativeRoot = resolveCanonicalProjectRoot(taskProjectPath);
 
     const validatedEntries = [];
     const seenRelPaths = new Set();
@@ -108,6 +272,7 @@ export class KruschSymbolIndexer {
         fullPath
       });
     }
+    validatedEntries.sort((a, b) => a.relPath.localeCompare(b.relPath));
 
     let snapshotCount = 0;
     await withTransaction(async (client) => {
@@ -120,6 +285,7 @@ export class KruschSymbolIndexer {
         if (!extraction.ok) {
           continue;
         }
+        await acquireAdvisoryXactLock(client, 'krusch:task_symbols', taskId, entry.relPath);
         await client.query(
           `DELETE FROM krusch_task_symbols WHERE task_id = $1 AND file_path = $2`,
           [taskId, entry.relPath]
@@ -233,12 +399,24 @@ export class KruschSymbolIndexer {
    * Extract JS/TS symbols (functions, methods, classes, interfaces, types, enums)
    */
   static _extractJsTsSymbols(lines, relativePath, projectPath, symbols) {
+    const lexicalStates = scanJsLineLexicalStates(lines);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i].trim();
       const lineNum = i + 1;
+      const lex = lexicalStates[i];
 
-      // Skip comments
-      if (line.startsWith('//') || line.startsWith('/*') || line.startsWith('*')) continue;
+      // Skip comments and template literal text lines
+      if (
+        !line ||
+        lex.inBlockComment ||
+        lex.inTemplateText ||
+        lex.inString ||
+        line.startsWith('//') ||
+        line.startsWith('/*') ||
+        line.startsWith('*')
+      ) {
+        continue;
+      }
 
       // 1. Function declarations: [export] [default] [async] function name(args) [: returnType]
       const funcMatch = line.match(/^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*([a-zA-Z0-9_$]+)\s*(?:<[^>]+>)?\s*\(([^)]*)\)/);
@@ -315,8 +493,11 @@ export class KruschSymbolIndexer {
         continue;
       }
 
-      // 6. Exported or top-level const/let/var arrow or function assignments (skip indented local variables)
-      const exportVarMatch = lines[i].match(/^(?:export\s+(?:default\s+)?)?(?:const|let|var)\s+([a-zA-Z0-9_$]+)\s*(?::\s*[^=]+)?\s*=\s*(\([^)]*\)\s*=>|async\s*\([^)]*\)\s*=>)?/);
+      // 6. Module-level (lexical brace depth 0) const/let/var declarations (captures indented exports, excludes unindented locals)
+      const exportVarMatch =
+        lex.braceDepth === 0
+          ? line.match(/^(?:export\s+(?:default\s+)?)?(?:const|let|var)\s+([a-zA-Z0-9_$]+)\s*(?::\s*[^=]+)?\s*=\s*(\([^)]*\)\s*=>|async\s*\([^)]*\)\s*=>)?/)
+          : null;
       if (exportVarMatch) {
         const isArrow = Boolean(exportVarMatch[2]);
         symbols.push({
@@ -469,7 +650,7 @@ export class KruschSymbolIndexer {
    */
   static analyzeBlastRadius(projectPath, symbolQuery = '', options = {}) {
     const t0 = performance.now();
-    const resolvedRoot = path.resolve(projectPath || process.cwd());
+    const resolvedRoot = resolveCanonicalProjectRoot(projectPath);
     const maxFiles = options.maxFiles || 150;
     const files = KruschSymbolIndexer.discoverSourceFiles(resolvedRoot, maxFiles);
 
