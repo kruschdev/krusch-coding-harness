@@ -127,7 +127,14 @@ export function deobfuscateCommand(command, depth = 0) {
   // 2. Decode ANSI-C `$'...'` hex/octal/escaped segments before quote/backslash stripping
   out = out.replace(/\$'((?:\\.|[^'\\])*)'/g, (_, inner) => {
     const decoded = decodeAnsiCQuotedBody(inner);
-    return decoded === '' ? '""' : decoded;
+    if (decoded === '') return '""';
+    if (/[ \t\r\n]/.test(decoded)) {
+      const normalized = !/\S/.test(decoded) ? ' ' : decoded;
+      if (!normalized.includes("'")) return `'${normalized}'`;
+      if (!normalized.includes('"') && !normalized.includes('\\')) return `"${normalized}"`;
+      return normalized.replace(/([ \t])/g, '\\$1');
+    }
+    return decoded;
   });
 
   // 3. Expand `${IFS}` / `$IFS` separators and empty subshell placeholders
@@ -143,14 +150,16 @@ export function deobfuscateCommand(command, depth = 0) {
     emptyTokenSentinel += '_';
   }
   // Strip intra-word empty quotes and unquote non-whitespace quote segments (`r'm' -"r"f "/"` -> `rm -rf /`)
-  // Preserves spaces inside quoted multi-word strings (`sh -c "rm -rf /"`, `"my folder /"`).
+  // Preserves spaces inside quoted multi-word strings (`sh -c "rm -rf /"`, `"my folder /"`) and escaped `\"` inside double quotes.
   let prev;
   do {
     prev = out;
     out = out.replace(/(?<=^|[\s;|&()])(?:""|'')+(?=$|[\s;|&()])/g, emptyTokenSentinel);
-    out = out.replace(/''|""/g, '');
-    out = out.replace(/'([^'\s]+)'/g, '$1');
-    out = out.replace(/"([^"\s]+)"/g, '$1');
+    out = out.replace(/(?<!\\)''|(?<!\\)""/g, '');
+    out = out.replace(/(?<!\\)'([^'\s]+)'/g, '$1');
+    out = out.replace(/(?<!\\)"((?:\\.|[^"\s\\])+)"/g, (_, body) =>
+      body.replace(/\\(["\\$`])/g, '$1')
+    );
   } while (out !== prev);
 
   // 5. Strip intra-word backslash escapes (`\r\m`, `-\r\f`, `\/`) while keeping `\ ` escaped spaces
@@ -176,13 +185,30 @@ export function deobfuscateCommand(command, depth = 0) {
   // 7. Unwrap explicit `sh -c "..."` / `bash -c '...'` wrappers recursively
   if (depth < 3) {
     const shellDashC =
-      /\b(?:sudo\s+)?(?:\/(?:usr\/)?bin\/)?(?:env\s+)?(?:ba|z|da|k)?sh\s+-c\s+(['"])([\s\S]+?)\1/g;
-    out = out.replace(shellDashC, (_, _quote, innerCmd) => deobfuscateCommand(innerCmd, depth + 1));
+      /\b(?:sudo\s+)?(?:\/(?:usr\/)?bin\/)?(?:env\s+)?(?:ba|z|da|k)?sh\s+-c\s+(?:"((?:\\[\s\S]|[^"\\])+)"|'([^']+)')/g;
+    out = out.replace(shellDashC, (_, dqInner, sqInner) => {
+      const innerCmd =
+        dqInner !== undefined ? dqInner.replace(/\\(["\\$`])/g, '$1') : sqInner;
+      return deobfuscateCommand(innerCmd, depth + 1);
+    });
   }
 
   // 8. Restore standalone empty quoted tokens and normalize horizontal whitespace
+  // Shield escaped horizontal spaces (`\ ` / `\t`) so whitespace collapse and trim preserve token boundaries.
   out = out.replaceAll(emptyTokenSentinel, '""');
+  let escapedSpaceSentinel = '__KRUSCH_ESC_SP__';
+  while (out.includes(escapedSpaceSentinel)) {
+    escapedSpaceSentinel += '_';
+  }
+  let escapedTabSentinel = '__KRUSCH_ESC_TAB__';
+  while (out.includes(escapedTabSentinel)) {
+    escapedTabSentinel += '_';
+  }
+  out = out.replace(/(?<!\\)((?:\\\\)*)\\([ \t])/g, (_, bs, ws) =>
+    `${bs}${ws === '\t' ? escapedTabSentinel : escapedSpaceSentinel}`
+  );
   out = out.replace(/\r/g, ' ').replace(/[ \t]+/g, ' ').trim();
+  out = out.replaceAll(escapedSpaceSentinel, '\\ ').replaceAll(escapedTabSentinel, '\\\t');
 
   return out;
 }
@@ -202,6 +228,22 @@ function normalizeCandidatePath(rawPath) {
   return normalized.startsWith('./') ? normalized.slice(2) : normalized;
 }
 
+function trimUnescapedWhitespace(str) {
+  const trimmedStart = str.replace(/^[ \t\r\n]+/, '');
+  let end = trimmedStart.length;
+  while (end > 0 && /[ \t\r\n]/.test(trimmedStart[end - 1])) {
+    let backslashes = 0;
+    for (let i = end - 2; i >= 0 && trimmedStart[i] === '\\'; i--) {
+      backslashes++;
+    }
+    if (backslashes % 2 === 1) {
+      break;
+    }
+    end--;
+  }
+  return trimmedStart.slice(0, end);
+}
+
 /**
  * Split a normalized command into individual simple subcommands across shell operators.
  * @param {string} normalizedCmd
@@ -210,7 +252,7 @@ function normalizeCandidatePath(rawPath) {
 function splitShellSubcommands(normalizedCmd) {
   return normalizedCmd
     .split(/(?:&&|\|\||[;|&()\n`])/)
-    .map((part) => part.trim())
+    .map((part) => trimUnescapedWhitespace(part))
     .filter(Boolean);
 }
 
@@ -228,6 +270,13 @@ const SUDO_VALUE_FLAGS = new Set([
 const ENV_VALUE_FLAGS = new Set([
   '-u', '--unset', '-C', '--chdir', '-a', '--argv0'
 ]);
+
+function unquoteShellWord(word) {
+  return word.replace(
+    /"((?:\\[\s\S]|[^"\\])*)"|'([^']*)'|\\([\s\S])/g,
+    (_, dq, sq, esc) => (dq !== undefined ? dq.replace(/\\(["\\$`])/g, '$1') : (sq ?? esc))
+  );
+}
 
 /**
  * Check if a normalized command contains a catastrophic root, user-home, or system `rm` or `find / -delete`.
@@ -249,7 +298,7 @@ function matchesRootOrHomeWipe(normalizedInput, depth = 0) {
     /^(?:\/|\/\*+|\/\.\*|\.\.(?:\/\.\.)*\/?\*?|~|~\/\*?|~\/|\$HOME(?:\/\*?|\/)?|\$\{HOME\}(?:\/\*?|\/)?|\/(?:bin|boot|dev|etc|home|lib|lib64|proc|root|sbin|sys|usr|var)\/?\*?)$/;
 
   for (const segment of splitShellSubcommands(normalizedInput)) {
-    const rawTokens = segment.match(/(?:\\.|"[^"]*"|'[^']*'|\S)+/g);
+    const rawTokens = segment.match(/(?:\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'[^']*'|[^\s"'\\]|["'\\])+/g);
     if (!rawTokens || rawTokens.length === 0) continue;
 
     let idx = 0;
@@ -264,34 +313,33 @@ function matchesRootOrHomeWipe(normalizedInput, depth = 0) {
         const isEnv = tok === 'env';
         let handledByEnvSplit = false;
         idx++;
-        while (idx < rawTokens.length && rawTokens[idx].startsWith('-')) {
-          const flag = rawTokens[idx];
+        while (idx < rawTokens.length) {
+          const flag = isEnv ? unquoteShellWord(rawTokens[idx]) : rawTokens[idx];
+          if (!flag.startsWith('-')) {
+            break;
+          }
           idx++;
           if (flag === '--') {
             break;
           }
           if (isEnv) {
-            let splitPayload = null;
+            let unquotedPayload = null;
             if (flag === '-S' || flag === '--split-string') {
-              splitPayload = idx < rawTokens.length ? rawTokens[idx++] : '';
+              unquotedPayload = idx < rawTokens.length ? unquoteShellWord(rawTokens[idx++]) : '';
             } else if (flag.startsWith('--split-string=')) {
-              splitPayload = flag.slice('--split-string='.length);
+              unquotedPayload = flag.slice('--split-string='.length);
             } else if (/^-[iv0]*S/.test(flag)) {
               const sPos = flag.indexOf('S');
               if (sPos < flag.length - 1) {
-                splitPayload = flag.slice(sPos + 1);
+                unquotedPayload = flag.slice(sPos + 1);
               } else {
-                splitPayload = idx < rawTokens.length ? rawTokens[idx++] : '';
+                unquotedPayload = idx < rawTokens.length ? unquoteShellWord(rawTokens[idx++]) : '';
               }
             }
-            if (splitPayload !== null) {
+            if (unquotedPayload !== null) {
               if (depth >= 5) {
                 return true;
               }
-              const unquotedPayload = splitPayload.replace(
-                /"([^"]*)"|'([^']*)'|\\([\s\S])/g,
-                (_, dq, sq, esc) => dq ?? sq ?? esc
-              );
               const unquotedTrimmed = unquotedPayload.trim();
               const remainingTokens = rawTokens.slice(idx);
               const rebuiltParts = [];
@@ -305,7 +353,7 @@ function matchesRootOrHomeWipe(normalizedInput, depth = 0) {
                 rebuiltParts.push(unquotedTrimmed);
               }
               rebuiltParts.push(...remainingTokens);
-              const innerCmd = rebuiltParts.join(' ').trim();
+              const innerCmd = trimUnescapedWhitespace(rebuiltParts.join(' '));
               if (
                 innerCmd &&
                 matchesRootOrHomeWipe(deobfuscateCommand(innerCmd, depth + 1), depth + 1)
