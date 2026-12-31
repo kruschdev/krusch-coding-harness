@@ -711,3 +711,42 @@ test('R06-L3 #1 & #2 [P1]: policy-floor preserves quoted backslash/quote tokens 
     assert.equal(res.forbidden, false, `Expected ALLOWED for benign command: ${cmd}`);
   }
 });
+
+test('R07-L3 #1 [P1]: policy-floor decodes ANSI-C and intra-word backslashes quote-aware inside bash -c / sh -c / env -S wrappers', () => {
+  const floor = createKruschPolicyFloor();
+
+  const forbidden = [
+    'bash -c "sudo -D $\'\\x27\' rm -rf /"',
+    'sh -c "sudo -D $\'\\x27\' rm -rf /"',
+    'bash -c "sudo -D $\'\\\'\' rm -rf /"',
+    'bash -c "env -u $\'\\x27\' rm -rf /"',
+    'bash -c "rm -rf $\'\\x27\' /"',
+    'bash -c "echo $\'\\x27\'; rm -rf /"',
+    'bash -c "echo $\'\\x5c\'; rm -rf /"',
+    'bash -c "echo $\'\\\\\\\\\'; rm -rf /"',
+    'bash -c "echo $\'\\x27\'; rm -rf ~"',
+    'bash -c "echo $\'\\x27\'; rm -rf /etc"',
+    'sh -c "echo \'hi\'; sudo -D $\'\\x27\' rm -rf /"',
+    'bash -c "env -u $\'\\x5c\' rm -rf /"',
+    'bash -c "sudo -D $\'a\\\\\\\\\' rm -rf /"',
+    'bash -c "env -u $\'\\x22\' rm -rf /"',
+    'bash -c "$\'\\x72\\x6d\' -rf /"',
+    'env -S "$\'\\x72\\x6d\' -rf /"',
+    'env -S "sudo -D $\'\\x5c\' rm -rf /"',
+    'env -S "sudo -D $\'a\\\\\\\\\' rm -rf /"',
+    'env -S "sudo -p $\'a\\\' b\\\\\\\\\' rm -rf /"',
+  ];
+  for (const cmd of forbidden) {
+    const res = floor.evaluate('run_command', { command: cmd });
+    assert.equal(res.forbidden, true, `Expected FORBIDDEN for: ${cmd}`);
+  }
+
+  const allowed = [
+    'bash -c "echo $\'\\x27\'; echo ok"',
+    'env -S "echo $\'\\x5c\' demo" rm -r /',
+  ];
+  for (const cmd of allowed) {
+    const res = floor.evaluate('run_command', { command: cmd });
+    assert.equal(res.forbidden, false, `Expected ALLOWED for benign command: ${cmd}`);
+  }
+});

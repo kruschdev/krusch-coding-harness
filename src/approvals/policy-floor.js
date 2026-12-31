@@ -108,6 +108,132 @@ function tryDecodePrintableBase64(b64) {
  * @param {number} [depth=0]
  * @returns {string}
  */
+function decodeUnquotedAnsiCSegments(input) {
+  let result = '';
+  let i = 0;
+  const len = input.length;
+  while (i < len) {
+    const ch = input[i];
+    if (ch === '\\' && i + 1 < len) {
+      result += input.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < len) {
+        if (input[j] === '\\' && j + 1 < len) {
+          j += 2;
+          continue;
+        }
+        if (input[j] === '"') {
+          j++;
+          break;
+        }
+        j++;
+      }
+      result += input.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === "'") {
+      let j = i + 1;
+      while (j < len && input[j] !== "'") {
+        j++;
+      }
+      if (j < len) j++;
+      result += input.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === '$' && i + 1 < len && input[i + 1] === "'") {
+      let j = i + 2;
+      let closed = false;
+      while (j < len) {
+        if (input[j] === '\\' && j + 1 < len) {
+          j += 2;
+          continue;
+        }
+        if (input[j] === "'") {
+          closed = true;
+          break;
+        }
+        j++;
+      }
+      if (closed) {
+        const inner = input.slice(i + 2, j);
+        const decoded = decodeAnsiCQuotedBody(inner);
+        if (decoded === '') {
+          result += '""';
+        } else if (/[\s"'\\]/.test(decoded)) {
+          const normalized = !/\S/.test(decoded) ? ' ' : decoded;
+          if (!normalized.includes("'") && !normalized.includes('\\') && /\s/.test(normalized)) {
+            result += `'${normalized}'`;
+          } else {
+            result += `"${normalized.replace(/([\\"$`])/g, '\\$1')}"`;
+          }
+        } else {
+          result += decoded;
+        }
+        i = j + 1;
+        continue;
+      }
+    }
+    result += ch;
+    i++;
+  }
+  return result;
+}
+
+function stripUnquotedIntraWordBackslashes(input) {
+  let result = '';
+  let i = 0;
+  const len = input.length;
+  while (i < len) {
+    const ch = input[i];
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < len) {
+        if (input[j] === '\\' && j + 1 < len) {
+          j += 2;
+          continue;
+        }
+        if (input[j] === '"') {
+          j++;
+          break;
+        }
+        j++;
+      }
+      result += input.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === "'") {
+      let j = i + 1;
+      while (j < len && input[j] !== "'") {
+        j++;
+      }
+      if (j < len) j++;
+      result += input.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < len) {
+      const nextCh = input[i + 1];
+      if (/^[A-Za-z0-9_./~*:$=-]$/.test(nextCh)) {
+        result += nextCh;
+      } else {
+        result += input.slice(i, i + 2);
+      }
+      i += 2;
+      continue;
+    }
+    result += ch;
+    i++;
+  }
+  return result;
+}
+
 export function deobfuscateCommand(command, depth = 0) {
   if (typeof command !== 'string' || command.length === 0) {
     return '';
@@ -124,19 +250,8 @@ export function deobfuscateCommand(command, depth = 0) {
   // eslint-disable-next-line no-control-regex
   out = out.replace(/\x00/g, '');
 
-  // 2. Decode ANSI-C `$'...'` hex/octal/escaped segments before quote/backslash stripping
-  out = out.replace(/\$'((?:\\.|[^'\\])*)'/g, (_, inner) => {
-    const decoded = decodeAnsiCQuotedBody(inner);
-    if (decoded === '') return '""';
-    if (/[\s"'\\]/.test(decoded)) {
-      const normalized = !/\S/.test(decoded) ? ' ' : decoded;
-      if (!normalized.includes("'") && !normalized.includes('\\') && /\s/.test(normalized)) {
-        return `'${normalized}'`;
-      }
-      return `"${normalized.replace(/([\\"$`])/g, '\\$1')}"`;
-    }
-    return decoded;
-  });
+  // 2. Decode unquoted ANSI-C `$'...'` hex/octal/escaped segments (skipping `"..."` / `'...'` spans for recursive unwrap)
+  out = decodeUnquotedAnsiCSegments(out);
 
   // 3. Expand `${IFS}` / `$IFS` separators and empty subshell placeholders
   out = out.replace(/\$\{IFS[^}]*\}/gi, ' ');
@@ -166,8 +281,8 @@ export function deobfuscateCommand(command, depth = 0) {
     });
   } while (out !== prev);
 
-  // 5. Strip intra-word backslash escapes (`\r\m`, `-\r\f`, `\/`) while keeping `\ ` escaped spaces
-  out = out.replace(/\\([A-Za-z0-9_./~*:$=-])/g, '$1');
+  // 5. Strip unquoted intra-word backslash escapes (`\r\m`, `-\r\f`, `\/`) while keeping `\ ` escaped spaces and quoted spans intact
+  out = stripUnquotedIntraWordBackslashes(out);
 
   // 6. Decode inline `echo/printf <b64> | base64 -d | sh/bash` and `base64 -d <<< <b64> | sh/bash`
   if (depth < 3 && /base64/i.test(out)) {
