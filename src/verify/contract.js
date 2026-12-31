@@ -111,6 +111,12 @@ export class KruschVerificationContract {
     const timeoutMs = options.timeoutMs || contract?.timeoutMs || 60000;
     const isSandboxDisabled = options.sandbox === false || contract?.sandbox === false;
     const strictCommandOnly = Boolean(options.strictCommandOnly || contract?.strictCommandOnly);
+    const capOptions = {
+      ...options,
+      strictCommandOnly,
+      allowedCommand: contract?.command,
+      verificationCommand: options.verificationCommand || contract?.command
+    };
 
     if (strictCommandOnly) {
       const cap = KruschVerificationContract.checkStrictCommand(effectiveCommand, {
@@ -127,18 +133,45 @@ export class KruschVerificationContract {
           stderr: errMessage,
           passed: false,
           durationMs: 0,
+          sandboxType: 'rejected',
+          sandboxConfig: {},
+          envSnapshot: {},
+          fileManifest: [],
+          replayToken: null,
           extractedErrors: [{ type: 'CapabilityViolation', message: errMessage }],
           stagedTreeExecuted: true
         };
       }
     }
 
-    // If sandboxing is disabled or no staged diffs, run directly in projectPath
-    if (isSandboxDisabled || !stagedDiffs || stagedDiffs.length === 0) {
+    // Always enforce capability validation even when stagedDiffs is empty or sandbox is disabled
+    const capability = KruschSandbox.validateCapability(effectiveCommand, capOptions);
+    if (!capability.allowed) {
+      const errMessage = `Capability Violation: ${capability.reason}`;
+      return {
+        command: effectiveCommand,
+        exitCode: 126,
+        stdout: '',
+        stderr: errMessage,
+        passed: false,
+        durationMs: 0,
+        sandboxType: 'rejected',
+        sandboxConfig: {},
+        envSnapshot: {},
+        fileManifest: [],
+        replayToken: null,
+        extractedErrors: [{ type: 'CapabilityViolation', message: errMessage }],
+        stagedTreeExecuted: true
+      };
+    }
+
+    // If there are no staged diffs, run directly in projectPath (after capability validation)
+    if (!stagedDiffs || stagedDiffs.length === 0) {
       return KruschTestRunner.runCommand(effectiveCommand, projectPath, { timeoutMs });
     }
 
     // Build isolated staged tree sandbox in temp directory
+    // (still materialized even when sandbox: false so staged edits are actually tested without mutating disk)
     const sandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-staged-tree-'));
 
     try {
@@ -158,12 +191,33 @@ export class KruschVerificationContract {
         }
       }
 
-      // Overlay staged diff contents inside sandbox
+      // Overlay staged diff contents inside sandbox with containment check
       for (const diff of stagedDiffs) {
         const filePath = diff.file_path || diff.filePath;
-        const stagedContent = diff.staged_content !== undefined ? diff.staged_content : diff.content;
+        const stagedContent = diff.staged_content !== undefined
+          ? diff.staged_content
+          : (diff.stagedContent !== undefined ? diff.stagedContent : diff.content);
         if (filePath && stagedContent !== undefined && stagedContent !== null) {
           const destPath = path.resolve(sandboxDir, filePath);
+          const relDest = path.relative(sandboxDir, destPath);
+          if (!relDest || relDest === '.' || relDest.startsWith('..') || path.isAbsolute(relDest)) {
+            const errMessage = `Verification Contract Violation: Staged path '${filePath}' escapes sandbox directory.`;
+            return {
+              command: effectiveCommand,
+              exitCode: 126,
+              stdout: '',
+              stderr: errMessage,
+              passed: false,
+              durationMs: 0,
+              sandboxType: 'rejected',
+              sandboxConfig: {},
+              envSnapshot: {},
+              fileManifest: [],
+              replayToken: null,
+              extractedErrors: [{ type: 'ContractViolation', message: errMessage }],
+              stagedTreeExecuted: true
+            };
+          }
           fs.mkdirSync(path.dirname(destPath), { recursive: true });
           fs.writeFileSync(destPath, stagedContent, 'utf-8');
         }
@@ -176,10 +230,8 @@ export class KruschVerificationContract {
         stagedDir: sandboxDir,
         stagedDiffs,
         options: {
-          ...options,
-          strictCommandOnly,
-          allowedCommand: contract?.command,
-          verificationCommand: options.verificationCommand || contract?.command,
+          ...capOptions,
+          forceProcess: isSandboxDisabled,
           timeoutMs
         }
       });

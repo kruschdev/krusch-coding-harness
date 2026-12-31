@@ -220,19 +220,87 @@ export class ModelDrivenContextManager {
   /**
    * Prepare history for a model turn. Lets the model own compaction unless total tokens
    * breach the hard OOM safety net (`hardFallbackRatio * tokenBudget`).
+   * After invoking `fallbackCompactor`, rechecks the token budget and progressively trims
+   * oversized tool-result blocks (and bulky stage_diff arguments) while preserving
+   * `tool_call`/`tool_result` pairing and UTF-16 surrogate-pair safety.
    */
   prepareTurnMessages(messages = [], fallbackCompactor = null, systemPromptChars = 0) {
-    const totalTokens = estimateMessagesTokens(messages) + Math.ceil(systemPromptChars / 4);
+    const systemTokens = Math.ceil(systemPromptChars / 4);
+    const totalTokens = estimateMessagesTokens(messages) + systemTokens;
     const hardLimit = Math.floor(this.tokenBudget * this.hardFallbackRatio);
 
     if (totalTokens > hardLimit && typeof fallbackCompactor === 'function') {
-      const compacted = fallbackCompactor(messages);
+      let compacted = fallbackCompactor(messages).map((msg) => (msg ? { ...msg } : msg));
+      let afterTokens = estimateMessagesTokens(compacted) + systemTokens;
+
+      const trimToolAndStageDiffs = (list, charCap, includeRecent = false) => {
+        const limitIdx = includeRecent ? list.length : Math.max(1, list.length - 2);
+        const next = list.slice();
+        for (let i = 1; i < limitIdx; i++) {
+          const msg = next[i];
+          if (!msg) continue;
+          if (msg.role === 'tool' && typeof msg.content === 'string' && msg.content.length > charCap) {
+            const head = sliceWellFormedUtf16(msg.content, charCap);
+            const candidateContent = `${head}\n...[emergency-trimmed ${msg.content.length - head.length} chars]`;
+            if (candidateContent.length < msg.content.length) {
+              next[i] = { ...msg, content: candidateContent };
+            }
+          } else if (msg.role === 'assistant' && Array.isArray(msg.tool_calls)) {
+            let changed = false;
+            const trimmedCalls = msg.tool_calls.map((tc) => {
+              if (
+                tc?.function?.name === 'stage_diff' &&
+                typeof tc.function?.arguments === 'string' &&
+                tc.function.arguments.length > charCap
+              ) {
+                try {
+                  const parsed = JSON.parse(tc.function.arguments);
+                  if (typeof parsed.content === 'string' && parsed.content.length > charCap) {
+                    const head = sliceWellFormedUtf16(parsed.content, charCap);
+                    const candidate = `${head}\n...[emergency-trimmed ${parsed.content.length - head.length} chars]`;
+                    if (candidate.length < parsed.content.length) {
+                      parsed.content = candidate;
+                      changed = true;
+                      return {
+                        ...tc,
+                        function: { ...tc.function, arguments: JSON.stringify(parsed) }
+                      };
+                    }
+                  }
+                } catch (_err) {
+                  // Preserve original arguments if JSON parsing fails
+                }
+              }
+              return tc;
+            });
+            if (changed) {
+              next[i] = { ...msg, tool_calls: trimmedCalls };
+            }
+          }
+          if (estimateMessagesTokens(next) + systemTokens <= hardLimit) {
+            break;
+          }
+        }
+        return next;
+      };
+
+      const progressiveCaps = [600, 300, 120, 60];
+      for (const cap of progressiveCaps) {
+        if (afterTokens <= hardLimit) break;
+        compacted = trimToolAndStageDiffs(compacted, cap, false);
+        afterTokens = estimateMessagesTokens(compacted) + systemTokens;
+        if (afterTokens <= hardLimit) break;
+        compacted = trimToolAndStageDiffs(compacted, cap, true);
+        afterTokens = estimateMessagesTokens(compacted) + systemTokens;
+      }
+
       const saved = Math.max(0, estimateMessagesTokens(messages) - estimateMessagesTokens(compacted));
       this.emergencyFallbacks++;
       this.tokensSavedEst += saved;
       this.events.push({
         type: 'emergency_fallback',
         totalTokensBefore: totalTokens,
+        totalTokensAfter: afterTokens,
         hardLimit,
         estimatedTokensSaved: saved,
         timestamp: new Date().toISOString()
@@ -241,7 +309,7 @@ export class ModelDrivenContextManager {
         messages: compacted,
         emergencyFallbackTriggered: true,
         estimatedTokensBefore: totalTokens,
-        estimatedTokensAfter: estimateMessagesTokens(compacted) + Math.ceil(systemPromptChars / 4)
+        estimatedTokensAfter: afterTokens
       };
     }
 

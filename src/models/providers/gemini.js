@@ -39,17 +39,106 @@ export class GeminiAdapter extends BaseModelAdapter {
     const systemParts = [];
     const contents = [];
 
-    for (const msg of messages) {
+    const toolCallNameById = new Map();
+    for (let i = 0; i < messages.length; i++) {
+      const msg = messages[i];
+      if (!msg || typeof msg !== 'object') continue;
       const contentStr =
-        typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
+        typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? '');
+
       if (msg.role === 'system') {
         systemParts.push({ text: contentStr });
-      } else {
-        contents.push({
-          role: msg.role === 'assistant' || msg.role === 'model' ? 'model' : 'user',
-          parts: [{ text: contentStr }],
-        });
+        continue;
       }
+
+      if (msg.role === 'tool') {
+        const responseParts = [];
+        let j = i;
+        while (j < messages.length && messages[j]?.role === 'tool') {
+          const tm = messages[j];
+          const fnName =
+            tm.name ||
+            tm.tool_name ||
+            (tm.tool_call_id && toolCallNameById.get(tm.tool_call_id)) ||
+            'tool';
+          let responseObj;
+          if (tm.content && typeof tm.content === 'object' && !Array.isArray(tm.content)) {
+            responseObj = tm.content;
+          } else if (typeof tm.content === 'string') {
+            try {
+              const parsed = JSON.parse(tm.content);
+              responseObj =
+                parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+                  ? parsed
+                  : { result: parsed };
+            } catch (_ignore) {
+              responseObj = { result: tm.content };
+            }
+          } else {
+            responseObj = { result: tm.content ?? null };
+          }
+          responseParts.push({
+            functionResponse: {
+              name: fnName,
+              response: responseObj,
+            },
+          });
+          j++;
+        }
+        contents.push({
+          role: 'user',
+          parts: responseParts,
+        });
+        i = j - 1;
+        continue;
+      }
+
+      if (msg.role === 'assistant' || msg.role === 'model') {
+        const parts = [];
+        if (contentStr) {
+          parts.push({ text: contentStr });
+        }
+        if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+          for (const tc of msg.tool_calls) {
+            const fnName = tc?.function?.name ?? tc?.name;
+            if (!fnName) continue;
+            if (tc?.id) {
+              toolCallNameById.set(tc.id, fnName);
+            }
+            const rawArgs = tc?.function?.arguments ?? tc?.args ?? {};
+            let parsedArgs = {};
+            if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+              parsedArgs = rawArgs;
+            } else if (typeof rawArgs === 'string') {
+              try {
+                const parsed = JSON.parse(rawArgs);
+                parsedArgs =
+                  parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+                    ? parsed
+                    : { raw: rawArgs };
+              } catch (_ignore) {
+                parsedArgs = { raw: rawArgs };
+              }
+            }
+            parts.push({
+              functionCall: {
+                name: fnName,
+                args: parsedArgs,
+              },
+            });
+          }
+        }
+        contents.push({
+          role: 'model',
+          parts: parts.length > 0 ? parts : [{ text: '' }],
+        });
+        continue;
+      }
+
+      contents.push({
+        role: 'user',
+        parts: [{ text: contentStr }],
+      });
     }
 
     const generationConfig = {

@@ -27,8 +27,11 @@ export class MockModelAdapter extends BaseModelAdapter {
     }
 
     if (this.simulateTrajectory) {
-      if (this.callCount === 1) {
-        // PLAN Phase: read-only mapping and inspection
+      const toolNames = new Set(Array.isArray(tools) ? tools.map(t => t.name) : []);
+      const hasPhaseTools = toolNames.size > 0;
+
+      if (hasPhaseTools ? toolNames.has('finish_plan') : this.callCount === 1) {
+        // PLAN Phase: read-only mapping and explicit plan completion
         return {
           text: 'Examining repository structure and preparing implementation hypothesis.',
           toolCalls: [
@@ -38,14 +41,25 @@ export class MockModelAdapter extends BaseModelAdapter {
               args: {
                 path: 'package.json'
               }
+            },
+            {
+              id: 'call_mock_finish_plan_1',
+              name: 'finish_plan',
+              args: {
+                planSummary: 'Inspected repository manifest; ready to stage demo update.'
+              }
             }
           ],
           usage: { total_tokens: 80, prompt_tokens: 50, completion_tokens: 30 },
           latencyMs: 5,
           modelId
         };
-      } else if (this.callCount === 2) {
-        // IMPLEMENT Phase: stage verified diff into PostgreSQL
+      } else if (
+        hasPhaseTools
+          ? (toolNames.has('stage_diff') && toolNames.has('request_verification'))
+          : this.callCount === 2
+      ) {
+        // IMPLEMENT Phase: stage verified diff into PostgreSQL and request verification
         return {
           text: 'Staging verified code modification into PostgreSQL ACID storage.',
           toolCalls: [
@@ -57,13 +71,20 @@ export class MockModelAdapter extends BaseModelAdapter {
                 content: '// Krusch verified code update\nexport function demo() { return "verified"; }\n',
                 explanation: 'Simulated code improvement'
               }
+            },
+            {
+              id: 'call_mock_req_verify_1',
+              name: 'request_verification',
+              args: {
+                reason: 'Simulated diff staged and ready for verification'
+              }
             }
           ],
           usage: { total_tokens: 120, prompt_tokens: 80, completion_tokens: 40 },
           latencyMs: 8,
           modelId
         };
-      } else if (this.callCount === 3) {
+      } else if (hasPhaseTools ? toolNames.has('run_command') : this.callCount === 3) {
         // VERIFY Phase: run verification command against staged changes
         return {
           text: 'Running verification test suite to validate staged modifications.',
@@ -81,6 +102,7 @@ export class MockModelAdapter extends BaseModelAdapter {
           modelId
         };
       } else {
+        // APPROVAL_GATE Phase: wait for approval without mutating disk unapproved
         return {
           text: 'Verification passed with exit code 0. Staged diff is validated and ready for approval.',
           toolCalls: [],

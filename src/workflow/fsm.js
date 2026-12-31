@@ -118,6 +118,10 @@ export class KruschFSM {
     // 1. Fetch current authoritative DB phase
     await this.syncPhase();
 
+    if (targetPhase === HARNESS_PHASES.ABORTED && this._cachedPhase === HARNESS_PHASES.ABORTED) {
+      return { from: HARNESS_PHASES.ABORTED, to: HARNESS_PHASES.ABORTED, idempotent: true };
+    }
+
     const allowed = KruschFSM.getAllowedTransitions()[this._cachedPhase] || [];
     if (!allowed.includes(targetPhase)) {
       throw new Error(

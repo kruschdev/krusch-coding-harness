@@ -41,6 +41,64 @@ export function isBubblewrapAvailable() {
   return bwrapAvailableCache;
 }
 
+function findUnsafeShellOperator(cmd) {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    const next = cmd[i + 1];
+
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false;
+      } else if (ch === '`') {
+        return '`';
+      } else if (ch === '$' && next === '(') {
+        return '$(';
+      } else if (ch === '\n' || ch === '\r') {
+        return '\\n';
+      }
+      continue;
+    }
+
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === '\n' || ch === '\r') return '\\n';
+    if (ch === ';') return ';';
+    if (ch === '&' && next === '&') return '&&';
+    if (ch === '&') return '&';
+    if (ch === '|' && next === '|') return '||';
+    if (ch === '|') return '|';
+    if (ch === '>') return '>';
+    if (ch === '<') return '<';
+    if (ch === '`') return '`';
+    if (ch === '$' && next === '(') return '$(';
+  }
+  if (inSingle || inDouble) {
+    return 'unterminated quote';
+  }
+  return null;
+}
+
 export class KruschSandbox {
   /**
    * Validate that a command is a legitimate test verification command, not an unverified shell escape.
@@ -66,6 +124,12 @@ export class KruschSandbox {
     );
 
     if (matchesStandardRunner) {
+      // Reject unquoted shell control/substitution/redirect operators (and ` / $( inside double quotes)
+      const unsafeOp = findUnsafeShellOperator(trimmed);
+      if (unsafeOp) {
+        return { allowed: false, reason: `Command contains unauthorized shell operator: ${unsafeOp}` };
+      }
+
       // Reject dangerous shell injection attempts even if prefix matches
       const forbiddenPatterns = [
         /\bcurl\b/i,
@@ -99,7 +163,7 @@ export class KruschSandbox {
   static computeReplayToken(command, fileManifest, envSnapshot) {
     const payload = JSON.stringify({
       command,
-      fileManifest: (fileManifest || []).sort((a, b) => a.path.localeCompare(b.path)),
+      fileManifest: [...(fileManifest || [])].sort((a, b) => a.path.localeCompare(b.path)),
       envSnapshot
     });
     return crypto.createHash('sha256').update(payload).digest('hex');
@@ -142,14 +206,20 @@ export class KruschSandbox {
       FORCE_COLOR: '0',
       NODE_ENV: 'test',
       PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
-      HOME: process.env.HOME || '/tmp'
+      HOME: process.env.HOME || '/tmp',
+      TMPDIR: '/tmp'
     };
 
     // File manifest for replayability
-    const fileManifest = stagedDiffs.map(d => ({
-      path: d.file_path || d.filePath,
-      sha256: d.sha256_hash || d.sha256 || crypto.createHash('sha256').update(d.staged_content || d.content || '').digest('hex')
-    }));
+    const fileManifest = stagedDiffs.map(d => {
+      const content = d.staged_content !== undefined
+        ? d.staged_content
+        : (d.stagedContent !== undefined ? d.stagedContent : (d.content || ''));
+      return {
+        path: d.file_path || d.filePath,
+        sha256: d.sha256_hash || d.sha256 || crypto.createHash('sha256').update(content).digest('hex')
+      };
+    });
 
     const replayToken = KruschSandbox.computeReplayToken(command, fileManifest, envSnapshot);
 
@@ -181,6 +251,14 @@ export class KruschSandbox {
         parsedTokens.push(m[1] ?? m[2] ?? m[3]);
       }
       if (parsedTokens[0] === 'node') {
+        const nodePermEnv = {
+          CI: 'true',
+          FORCE_COLOR: '0',
+          NODE_ENV: 'test',
+          NODE_NO_WARNINGS: '1',
+          PATH: envSnapshot.PATH
+        };
+        const nodePermReplayToken = KruschSandbox.computeReplayToken(command, fileManifest, nodePermEnv);
         return KruschSandbox._runNodePermission({
           command,
           nodeArgs: parsedTokens.slice(1),
@@ -189,9 +267,9 @@ export class KruschSandbox {
           extraReadPaths: Array.isArray(options.extraReadPaths) ? options.extraReadPaths : [],
           allowWritePaths: Array.isArray(options.allowWritePaths) ? options.allowWritePaths : [],
           timeoutMs,
-          envSnapshot,
+          envSnapshot: nodePermEnv,
           fileManifest,
-          replayToken
+          replayToken: nodePermReplayToken
         });
       }
     }
@@ -268,10 +346,10 @@ export class KruschSandbox {
     };
 
     const minimalEnv = {
-      CI: 'true',
-      FORCE_COLOR: '0',
-      NODE_ENV: 'test',
-      NODE_NO_WARNINGS: '1',
+      CI: envSnapshot.CI ?? 'true',
+      FORCE_COLOR: envSnapshot.FORCE_COLOR ?? '0',
+      NODE_ENV: envSnapshot.NODE_ENV ?? 'test',
+      NODE_NO_WARNINGS: envSnapshot.NODE_NO_WARNINGS ?? '1',
       PATH: envSnapshot.PATH
     };
 
@@ -379,7 +457,8 @@ export class KruschSandbox {
     const bwrapArgs = [
       '--ro-bind', '/', '/',
       '--dev', '/dev',
-      '--proc', '/proc'
+      '--proc', '/proc',
+      '--tmpfs', '/tmp'
     ];
 
     if (!allowNetwork) {

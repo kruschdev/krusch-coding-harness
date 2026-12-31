@@ -481,11 +481,15 @@ export class KruschTools {
       const lines = rawContent.split('\n');
       const totalLines = lines.length;
 
-      const startLine = Math.max(1, parseInt(args.startLine || args.start_line || 1, 10));
-      const maxLines = Math.min(parseInt(args.maxLines || args.max_lines || 200, 10), 500);
-      const endLine = args.endLine || args.end_line
-        ? Math.min(parseInt(args.endLine || args.end_line, 10), totalLines)
-        : Math.min(startLine + maxLines - 1, totalLines);
+      const parsedStart = parseInt(args.startLine ?? args.start_line, 10);
+      const startLine = Number.isFinite(parsedStart) && parsedStart >= 1 ? parsedStart : 1;
+      const parsedMax = parseInt(args.maxLines ?? args.max_lines, 10);
+      const maxLines = Number.isFinite(parsedMax) && parsedMax >= 1 ? Math.min(parsedMax, 500) : 200;
+      const parsedEnd = parseInt(args.endLine ?? args.end_line, 10);
+      const maxAllowedEnd = Math.min(startLine + maxLines - 1, totalLines);
+      const endLine = Number.isFinite(parsedEnd) && parsedEnd >= startLine
+        ? Math.min(parsedEnd, maxAllowedEnd)
+        : maxAllowedEnd;
 
       const slice = lines.slice(startLine - 1, endLine);
       const numberedContent = slice.map((line, idx) => `${startLine + idx} | ${line}`).join('\n');
@@ -517,23 +521,53 @@ export class KruschTools {
         return { error: 'Invalid newString: binary null bytes detected in replacement text.' };
       }
 
-      const { projectPath, filePath } = canonicalizePaths(this.projectPath, args.path);
+      let projectPath;
+      let filePath;
+      try {
+        ({ projectPath, filePath } = canonicalizePaths(this.projectPath, args.path));
+      } catch (err) {
+        return { error: err.message };
+      }
       if (isHiddenTestsPath(filePath)) {
         return { error: `Access denied: '${args.path}' is a protected evaluation file.` };
       }
       const fullPath = path.resolve(projectPath, filePath);
       const diskExists = fs.existsSync(fullPath) && !fs.statSync(fullPath).isDirectory();
-      const originalContent = diskExists ? fs.readFileSync(fullPath, 'utf-8') : null;
+      const diskContent = diskExists ? fs.readFileSync(fullPath, 'utf-8') : null;
+      const diskSha256 = diskContent !== null
+        ? crypto.createHash('sha256').update(diskContent).digest('hex')
+        : null;
 
-      let baseContent = originalContent;
-      try {
-        const pendingDiffs = await KruschStateManager.getPendingDiffs(this.taskId);
-        const matched = pendingDiffs.find(d => d.file_path === filePath);
-        if (matched && typeof matched.staged_content === 'string') {
+      // Propagate DB errors instead of silently falling back to disk content
+      const pendingDiffs = await KruschStateManager.getPendingDiffs(this.taskId);
+      const matched = pendingDiffs.find(d => d.file_path === filePath);
+
+      let originalContent = diskContent;
+      let baseContent = diskContent;
+      if (matched) {
+        const pendingOrigSha = matched.original_sha256 || (
+          typeof matched.original_content === 'string'
+            ? crypto.createHash('sha256').update(matched.original_content).digest('hex')
+            : null
+        );
+        if (pendingOrigSha !== null && diskSha256 !== pendingOrigSha) {
+          return {
+            error: 'DISK_DRIFT_CONFLICT',
+            filePath,
+            message: `Concurrent disk drift detected on '${filePath}': disk SHA-256 (${diskSha256 ? diskSha256.slice(0, 12) : 'missing'}) does not match pending diff original_sha256 (${pendingOrigSha.slice(0, 12)}). Refusing to restage.`
+          };
+        }
+        if (pendingOrigSha === null && diskExists) {
+          return {
+            error: 'DISK_DRIFT_CONFLICT',
+            filePath,
+            message: `Concurrent disk drift detected on '${filePath}': pending diff represents a new file, but file now exists on disk.`
+          };
+        }
+        originalContent = matched.original_content !== undefined ? matched.original_content : diskContent;
+        if (typeof matched.staged_content === 'string') {
           baseContent = matched.staged_content;
         }
-      } catch (_ignore) {
-        // Fallback to disk content
       }
 
       if (baseContent === null && !diskExists) {
@@ -574,7 +608,13 @@ export class KruschTools {
         return { error: 'Invalid content: binary null bytes detected in staged text content.' };
       }
 
-      const { projectPath, filePath } = canonicalizePaths(this.projectPath, args.path);
+      let projectPath;
+      let filePath;
+      try {
+        ({ projectPath, filePath } = canonicalizePaths(this.projectPath, args.path));
+      } catch (err) {
+        return { error: err.message };
+      }
       if (isHiddenTestsPath(filePath)) {
         return { error: `Access denied: '${args.path}' is a protected evaluation file.` };
       }

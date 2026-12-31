@@ -97,7 +97,9 @@ export function extractBoundedLineWindow(relPath, targetLine, { projectPath, sta
   if (Array.isArray(stagedDiffs)) {
     const matched = stagedDiffs.find((d) => (d.file_path || d.filePath) === relPath);
     if (matched) {
-      const staged = matched.staged_content !== undefined ? matched.staged_content : matched.content;
+      const staged = matched.staged_content !== undefined
+        ? matched.staged_content
+        : (matched.stagedContent !== undefined ? matched.stagedContent : matched.content);
       if (typeof staged === 'string') {
         content = staged;
       }

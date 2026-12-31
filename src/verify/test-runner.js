@@ -237,27 +237,31 @@ export class KruschTestRunner {
       } catch (_) {}
     }
 
-    // 2. Python (pytest or unittest)
-    if (
-      fs.existsSync(path.join(projectPath, 'pytest.ini')) ||
-      fs.existsSync(path.join(projectPath, 'pyproject.toml')) ||
-      fs.existsSync(path.join(projectPath, 'setup.py')) ||
-      fs.existsSync(path.join(projectPath, 'tests'))
-    ) {
-      return 'pytest';
-    }
-
-    // 3. Rust (Cargo.toml)
+    // 2. Explicit Rust (Cargo.toml)
     if (fs.existsSync(path.join(projectPath, 'Cargo.toml'))) {
       return 'cargo test';
     }
 
-    // 4. Go (go.mod)
+    // 3. Explicit Go (go.mod)
     if (fs.existsSync(path.join(projectPath, 'go.mod'))) {
       return 'go test ./...';
     }
 
-    // 5. Makefile
+    // 4. Explicit Python manifests (pytest.ini, pyproject.toml, setup.py)
+    if (
+      fs.existsSync(path.join(projectPath, 'pytest.ini')) ||
+      fs.existsSync(path.join(projectPath, 'pyproject.toml')) ||
+      fs.existsSync(path.join(projectPath, 'setup.py'))
+    ) {
+      return 'pytest';
+    }
+
+    // 5. Generic tests/ directory heuristic
+    if (fs.existsSync(path.join(projectPath, 'tests'))) {
+      return 'pytest';
+    }
+
+    // 6. Makefile
     if (fs.existsSync(path.join(projectPath, 'Makefile'))) {
       return 'make test';
     }
@@ -439,22 +443,38 @@ export class KruschTestRunner {
         argv.push(match[1] ?? match[2] ?? match[3]);
       }
       const bin = argv[0] || 'true';
+      const scrubbedEnv = {
+        CI: 'true',
+        FORCE_COLOR: '0',
+        NODE_ENV: 'test',
+        PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+        HOME: process.env.HOME || '/tmp',
+        TMPDIR: process.env.TMPDIR || '/tmp'
+      };
       const proc = spawn(bin, argv.slice(1), {
         cwd,
         shell: false,
-        env: { ...process.env, CI: 'true', FORCE_COLOR: '0' }
+        detached: true,
+        env: scrubbedEnv
       });
 
       let stdout = '';
       let stderr = '';
+      let settled = false;
 
       const timer = setTimeout(() => {
-        proc.kill('SIGKILL');
+        if (settled) return;
+        settled = true;
+        try {
+          process.kill(-proc.pid, 'SIGKILL');
+        } catch (_) {
+          try { proc.kill('SIGKILL'); } catch (_) {}
+        }
         resolve({
           command,
           exitCode: -1,
-          stdout,
-          stderr: `${stderr}\nCommand timed out after ${timeoutMs}ms.`,
+          stdout: stdout.trim(),
+          stderr: `${stderr}\nCommand timed out after ${timeoutMs}ms.`.trim(),
           passed: false,
           durationMs: Date.now() - startTime
         });
@@ -470,6 +490,8 @@ export class KruschTestRunner {
 
       proc.on('close', (exitCode) => {
         clearTimeout(timer);
+        if (settled) return;
+        settled = true;
         const passed = exitCode === 0;
         resolve({
           command,
@@ -483,6 +505,8 @@ export class KruschTestRunner {
 
       proc.on('error', (err) => {
         clearTimeout(timer);
+        if (settled) return;
+        settled = true;
         resolve({
           command,
           exitCode: -1,

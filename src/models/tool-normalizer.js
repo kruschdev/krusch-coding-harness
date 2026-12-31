@@ -33,8 +33,20 @@ export class KruschToolNormalizer {
    * Extract uniform tool calls from an OpenAI/OpenRouter chat response.
    */
   static parseOpenAIResponse(data) {
-    const choice = data?.choices?.[0];
-    const message = choice?.message || {};
+    if (!data || typeof data !== 'object') {
+      throw new Error('OpenAI provider error: invalid or empty response payload');
+    }
+    if (data.error) {
+      const errMsg = typeof data.error === 'string'
+        ? data.error
+        : (data.error.message || JSON.stringify(data.error));
+      throw new Error(`OpenAI provider error: ${errMsg}`);
+    }
+    if (!Array.isArray(data.choices) || data.choices.length === 0 || !data.choices[0]?.message) {
+      throw new Error('OpenAI provider error: response missing usable choices[0].message');
+    }
+    const choice = data.choices[0];
+    const message = choice.message;
     const text = message.content || '';
     const rawToolCalls = message.tool_calls || [];
 
@@ -113,7 +125,26 @@ export class KruschToolNormalizer {
    * and cachedContentTokenCount for Gemini 4 Argon) from a Gemini generateContent response.
    */
   static parseGeminiResponse(data) {
-    const candidate = data?.candidates?.[0] || {};
+    if (!data || typeof data !== 'object') {
+      throw new Error('Gemini provider error: invalid or empty response payload');
+    }
+    if (data.error) {
+      const errMsg = typeof data.error === 'string'
+        ? data.error
+        : (data.error.message || JSON.stringify(data.error));
+      throw new Error(`Gemini provider error: ${errMsg}`);
+    }
+    if (!Array.isArray(data.candidates) || data.candidates.length === 0) {
+      const blockReason = data.promptFeedback?.blockReason;
+      if (blockReason) {
+        throw new Error(`Gemini provider error: prompt blocked (${blockReason})`);
+      }
+      throw new Error('Gemini provider error: response missing usable candidates');
+    }
+    const candidate = data.candidates[0];
+    if (!candidate || typeof candidate !== 'object') {
+      throw new Error('Gemini provider error: candidate[0] is missing or invalid');
+    }
     const parts = candidate?.content?.parts || [];
     let text = '';
     let thought = '';
@@ -159,13 +190,32 @@ export class KruschToolNormalizer {
    * Extract uniform tool calls from Ollama chat response.
    */
   static parseOllamaResponse(data) {
+    if (!data || typeof data !== 'object') {
+      throw new Error('Ollama provider error: invalid or empty response payload');
+    }
+    if (data.error) {
+      const errMsg = typeof data.error === 'string'
+        ? data.error
+        : (data.error.message || JSON.stringify(data.error));
+      throw new Error(`Ollama provider error: ${errMsg}`);
+    }
     const message = data?.message || {};
     const text = message.content || '';
-    const toolCalls = (message.tool_calls || []).map((tc, idx) => ({
-      id: `ollama_call_${idx}`,
-      name: tc.function?.name,
-      args: tc.function?.arguments || {}
-    }));
+    const toolCalls = (message.tool_calls || []).map((tc, idx) => {
+      let parsedArgs = tc.function?.arguments || {};
+      if (typeof parsedArgs === 'string') {
+        try {
+          parsedArgs = JSON.parse(parsedArgs);
+        } catch (_ignore) {
+          parsedArgs = { raw: tc.function.arguments };
+        }
+      }
+      return {
+        id: tc.id || `ollama_call_${idx}`,
+        name: tc.function?.name,
+        args: parsedArgs
+      };
+    });
 
     return {
       text,
@@ -175,7 +225,7 @@ export class KruschToolNormalizer {
         prompt_tokens: data.prompt_eval_count || 0,
         completion_tokens: data.eval_count || 0
       },
-      finishReason: data.done ? 'stop' : 'unknown'
+      finishReason: data.done_reason || (data.done ? 'stop' : 'unknown')
     };
   }
 }

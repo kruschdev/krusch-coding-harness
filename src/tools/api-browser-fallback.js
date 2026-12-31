@@ -400,20 +400,18 @@ export class ApiToBrowserFallbackAgent {
         signal: controller.signal
       });
       const response = await Promise.race([fetchPromise, timeoutPromise]);
-      const durationMs = Date.now() - apiStartMs;
       apiStatus = response.status;
-      const parsedBody = await parseResponseBody(response);
-
-      attempts.push({
-        channel: 'rest_api',
-        url: apiRequest.url,
-        method,
-        status: response.status,
-        ok: Boolean(response.ok),
-        durationMs
-      });
 
       if (response.ok) {
+        const parsedBody = await Promise.race([parseResponseBody(response), timeoutPromise]);
+        attempts.push({
+          channel: 'rest_api',
+          url: apiRequest.url,
+          method,
+          status: response.status,
+          ok: true,
+          durationMs: Date.now() - apiStartMs
+        });
         return {
           ok: true,
           tool: 'krusch_api_browser_fallback',
@@ -435,6 +433,20 @@ export class ApiToBrowserFallbackAgent {
       const shouldFallback = this.fallbackStatuses.includes(response.status) || isAuthFallback;
 
       if (!shouldFallback) {
+        let parsedBody = null;
+        try {
+          parsedBody = await Promise.race([parseResponseBody(response), timeoutPromise]);
+        } catch (_bodyErr) {
+          parsedBody = null;
+        }
+        attempts.push({
+          channel: 'rest_api',
+          url: apiRequest.url,
+          method,
+          status: response.status,
+          ok: false,
+          durationMs: Date.now() - apiStartMs
+        });
         return {
           ok: false,
           tool: 'krusch_api_browser_fallback',
@@ -451,6 +463,14 @@ export class ApiToBrowserFallbackAgent {
         };
       }
 
+      attempts.push({
+        channel: 'rest_api',
+        url: apiRequest.url,
+        method,
+        status: response.status,
+        ok: false,
+        durationMs: Date.now() - apiStartMs
+      });
       fallbackReason = `HTTP_${response.status}`;
     } catch (err) {
       const durationMs = Date.now() - apiStartMs;
@@ -459,7 +479,7 @@ export class ApiToBrowserFallbackAgent {
         channel: 'rest_api',
         url: apiRequest.url,
         method,
-        status: null,
+        status: apiStatus,
         ok: false,
         durationMs,
         error: err?.message || String(err)
@@ -475,7 +495,7 @@ export class ApiToBrowserFallbackAgent {
             channel: 'rest_api',
             fallbackTriggered: false,
             fallbackReason: classification.reason,
-            apiStatus: null,
+            apiStatus,
             result: null,
             attempts
           }

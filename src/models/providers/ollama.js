@@ -9,12 +9,48 @@ export class OllamaAdapter extends BaseModelAdapter {
 
   async execute({ modelId, messages, tools = [], temperature = 0.2, signal }) {
     const startTime = Date.now();
-    const payload = {
-      model: modelId,
-      messages: messages.map(m => ({
+    const cleanModel = String(modelId || '').replace(/^ollama\//i, '');
+    const formattedMessages = messages.map((m) => {
+      const msg = {
         role: m.role,
-        content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content)
-      })),
+        content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '')
+      };
+      if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+        msg.tool_calls = m.tool_calls.map((tc) => {
+          const rawArgs = tc?.function?.arguments ?? tc?.args ?? {};
+          let objArgs = {};
+          if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+            objArgs = rawArgs;
+          } else if (typeof rawArgs === 'string') {
+            try {
+              const parsedArgs = JSON.parse(rawArgs);
+              objArgs = parsedArgs && typeof parsedArgs === 'object' && !Array.isArray(parsedArgs)
+                ? parsedArgs
+                : {};
+            } catch (_ignore) {
+              objArgs = {};
+            }
+          }
+          return {
+            ...(tc?.id ? { id: tc.id } : {}),
+            type: tc?.type || 'function',
+            function: {
+              name: tc?.function?.name ?? tc?.name,
+              arguments: objArgs
+            }
+          };
+        });
+      }
+      if (m.role === 'tool') {
+        if (m.tool_call_id) msg.tool_call_id = m.tool_call_id;
+        if (m.tool_name || m.name) msg.tool_name = m.tool_name || m.name;
+      }
+      return msg;
+    });
+
+    const payload = {
+      model: cleanModel,
+      messages: formattedMessages,
       stream: false,
       options: {
         temperature
@@ -45,6 +81,7 @@ export class OllamaAdapter extends BaseModelAdapter {
       text: parsed.text,
       toolCalls: parsed.toolCalls,
       usage: parsed.usage,
+      finishReason: parsed.finishReason,
       latencyMs,
       modelId
     };
