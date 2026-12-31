@@ -643,7 +643,7 @@ export class KruschTools {
       if (!args.query || typeof args.query !== 'string') {
         return { error: 'Invalid query: search query must be a non-empty string.' };
       }
-      const symbols = await KruschContextClient.searchCodeSymbols(args.query, 10);
+      const symbols = await KruschContextClient.searchCodeSymbols(args.query, 10, { projectPath: this.projectPath });
       return { query: args.query, results: symbols };
     }
 
@@ -660,6 +660,17 @@ export class KruschTools {
           verificationCommand: this.verificationCommand
         }
       );
+      const isCapabilityRejected =
+        result?.status === 'BLOCKED' ||
+        result?.sandboxType === 'rejected' ||
+        result?.exitCode === 126;
+      if (isCapabilityRejected) {
+        return {
+          ...result,
+          status: 'BLOCKED',
+          passed: false
+        };
+      }
       await KruschStateManager.recordVerificationRun(this.taskId, {
         command: args.command,
         exitCode: result.exitCode,

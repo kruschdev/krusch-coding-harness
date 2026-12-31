@@ -5,6 +5,7 @@ export class MockModelAdapter extends BaseModelAdapter {
     super(options);
     this.responses = options.responses || [];
     this.simulateTrajectory = options.simulateTrajectory ?? false;
+    this.verificationCommand = options.verificationCommand || null;
     this.callCount = 0;
   }
 
@@ -12,7 +13,7 @@ export class MockModelAdapter extends BaseModelAdapter {
     this.responses.push(response);
   }
 
-  async execute({ modelId, messages, tools }) {
+  async execute({ modelId, messages, tools, verificationCommand }) {
     this.callCount++;
 
     if (this.responses.length > 0) {
@@ -86,6 +87,10 @@ export class MockModelAdapter extends BaseModelAdapter {
         };
       } else if (hasPhaseTools ? toolNames.has('run_command') : this.callCount === 3) {
         // VERIFY Phase: run verification command against staged changes
+        const command =
+          (typeof verificationCommand === 'string' && verificationCommand.trim()) ||
+          (typeof this.verificationCommand === 'string' && this.verificationCommand.trim()) ||
+          'node -e "console.log(\'Mock verification suite passed\'); process.exit(0);"';
         return {
           text: 'Running verification test suite to validate staged modifications.',
           toolCalls: [
@@ -93,7 +98,7 @@ export class MockModelAdapter extends BaseModelAdapter {
               id: 'call_mock_verify_1',
               name: 'run_command',
               args: {
-                command: 'node -e "console.log(\'Mock verification suite passed\'); process.exit(0);"'
+                command
               }
             }
           ],

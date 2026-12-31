@@ -248,24 +248,37 @@ export class ModelDrivenContextManager {
           } else if (msg.role === 'assistant' && Array.isArray(msg.tool_calls)) {
             let changed = false;
             const trimmedCalls = msg.tool_calls.map((tc) => {
+              const fnName = tc?.function?.name;
               if (
-                tc?.function?.name === 'stage_diff' &&
+                (fnName === 'stage_diff' || fnName === 'edit_file') &&
                 typeof tc.function?.arguments === 'string' &&
                 tc.function.arguments.length > charCap
               ) {
                 try {
                   const parsed = JSON.parse(tc.function.arguments);
-                  if (typeof parsed.content === 'string' && parsed.content.length > charCap) {
-                    const head = sliceWellFormedUtf16(parsed.content, charCap);
-                    const candidate = `${head}\n...[emergency-trimmed ${parsed.content.length - head.length} chars]`;
-                    if (candidate.length < parsed.content.length) {
-                      parsed.content = candidate;
-                      changed = true;
-                      return {
-                        ...tc,
-                        function: { ...tc.function, arguments: JSON.stringify(parsed) }
-                      };
+                  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                    return tc;
+                  }
+                  let callChanged = false;
+                  const targetKeys = fnName === 'stage_diff'
+                    ? ['content']
+                    : ['oldString', 'old_string', 'newString', 'new_string'];
+                  for (const key of targetKeys) {
+                    if (typeof parsed[key] === 'string' && parsed[key].length > charCap) {
+                      const head = sliceWellFormedUtf16(parsed[key], charCap);
+                      const candidate = `${head}\n...[emergency-trimmed ${parsed[key].length - head.length} chars]`;
+                      if (candidate.length < parsed[key].length) {
+                        parsed[key] = candidate;
+                        callChanged = true;
+                      }
                     }
+                  }
+                  if (callChanged) {
+                    changed = true;
+                    return {
+                      ...tc,
+                      function: { ...tc.function, arguments: JSON.stringify(parsed) }
+                    };
                   }
                 } catch (_err) {
                   // Preserve original arguments if JSON parsing fails
@@ -292,6 +305,56 @@ export class ModelDrivenContextManager {
         if (afterTokens <= hardLimit) break;
         compacted = trimToolAndStageDiffs(compacted, cap, true);
         afterTokens = estimateMessagesTokens(compacted) + systemTokens;
+      }
+
+      // Safe atomic block-level fallback if progressive trimming still exceeds hardLimit.
+      // Preserves Block 0 (goal), latest turn block, and assistant/tool pairing.
+      if (afterTokens > hardLimit) {
+        const blocks = buildTurnBlocks(compacted);
+        if (blocks.length > 2) {
+          for (let dropEndBlock = 1; dropEndBlock <= blocks.length - 2 && afterTokens > hardLimit; dropEndBlock++) {
+            const removedCount = blocks
+              .slice(1, dropEndBlock + 1)
+              .reduce((acc, b) => acc + b.messages.length, 0);
+            const tailMsgs = blocks.slice(dropEndBlock + 1).flatMap((b) => b.messages);
+            const marker = tailMsgs[0]?.role === 'assistant'
+              ? [
+                  {
+                    role: 'assistant',
+                    content: `[Emergency compacted ${removedCount} earlier message(s) (Blocks 1..${dropEndBlock}) to fit hard context budget.]`
+                  },
+                  {
+                    role: 'user',
+                    content: 'Continue.'
+                  }
+                ]
+              : [
+                  {
+                    role: 'assistant',
+                    content: `[Emergency compacted ${removedCount} earlier message(s) (Blocks 1..${dropEndBlock}) to fit hard context budget.]`
+                  }
+                ];
+            const candidateWithMarker = normalizeRoleAlternation([
+              ...blocks[0].messages,
+              ...marker,
+              ...tailMsgs
+            ]);
+            const candidateWithoutMarker = normalizeRoleAlternation([
+              ...blocks[0].messages,
+              ...tailMsgs
+            ]);
+            const tokensWithMarker = estimateMessagesTokens(candidateWithMarker) + systemTokens;
+            const tokensWithoutMarker = estimateMessagesTokens(candidateWithoutMarker) + systemTokens;
+            const useWithoutMarker =
+              tokensWithMarker > hardLimit && tokensWithoutMarker < tokensWithMarker;
+            const chosen = useWithoutMarker ? candidateWithoutMarker : candidateWithMarker;
+            const chosenTokens = useWithoutMarker ? tokensWithoutMarker : tokensWithMarker;
+            if (chosenTokens < afterTokens) {
+              compacted = chosen;
+              afterTokens = chosenTokens;
+            }
+          }
+        }
       }
 
       const saved = Math.max(0, estimateMessagesTokens(messages) - estimateMessagesTokens(compacted));

@@ -10,30 +10,50 @@ export class ModelRegistry {
     this.mockAdapter = options.mockAdapter || new MockModelAdapter({ simulateTrajectory: options.simulateMockTrajectory });
   }
 
+  static resolveProviderForModel(modelId = '', options = {}) {
+    const id = String(modelId || '');
+    const lower = id.toLowerCase();
+
+    if (options.useMock || lower.startsWith('mock/')) {
+      return 'mock';
+    }
+
+    if (lower.startsWith('ollama/') || (!id.includes('/') && id.includes(':'))) {
+      return 'ollama';
+    }
+
+    if (
+      lower.startsWith('gemini/') ||
+      lower.startsWith('gemini-') ||
+      (lower.startsWith('google/gemini-') && (options.gemini || process.env.GEMINI_API_KEY))
+    ) {
+      return 'gemini';
+    }
+
+    // Default to OpenRouter for domain specialists and frontier models
+    return 'openrouter';
+  }
+
   getAdapter(modelId = '') {
-    if (this.options.useMock || modelId.startsWith('mock/')) {
+    const provider = ModelRegistry.resolveProviderForModel(modelId, this.options);
+    if (provider === 'mock') {
       return this.mockAdapter;
     }
 
-    if (modelId.startsWith('ollama/') || (!modelId.includes('/') && modelId.includes(':'))) {
+    if (provider === 'ollama') {
       if (!this.adapters.has('ollama')) {
         this.adapters.set('ollama', new OllamaAdapter(this.options.ollama));
       }
       return this.adapters.get('ollama');
     }
 
-    if (
-      modelId.startsWith('gemini/') ||
-      modelId.startsWith('gemini-') ||
-      (modelId.startsWith('google/gemini-') && (this.options.gemini || process.env.GEMINI_API_KEY))
-    ) {
+    if (provider === 'gemini') {
       if (!this.adapters.has('gemini')) {
         this.adapters.set('gemini', new GeminiAdapter(this.options.gemini));
       }
       return this.adapters.get('gemini');
     }
 
-    // Default to OpenRouter for domain specialists and frontier models
     if (!this.adapters.has('openrouter')) {
       this.adapters.set('openrouter', new OpenRouterAdapter(this.options.openrouter));
     }

@@ -130,56 +130,74 @@ export class KruschFSM {
     }
 
     // 2. Perform atomic transition with row lock & invariant validation
-    const result = await KruschStateManager.atomicTransitionPhase(
-      this.taskId,
-      targetPhase,
-      [this._cachedPhase],
-      async ({ task, client }) => {
-        // INVARIANT GUARD 1: VERIFY -> APPROVAL_GATE
-        // Requires that verification tests ran and the TRUE LATEST run passed!
-        if (task.phase === HARNESS_PHASES.VERIFY && targetPhase === HARNESS_PHASES.APPROVAL_GATE) {
-          const latestRun = await KruschStateManager.getLatestVerificationRun(this.taskId, client);
+    let result;
+    try {
+      result = await KruschStateManager.atomicTransitionPhase(
+        this.taskId,
+        targetPhase,
+        [this._cachedPhase],
+        async ({ task, client }) => {
+          // INVARIANT GUARD 1: VERIFY -> APPROVAL_GATE
+          // Requires that verification tests ran and the TRUE LATEST run passed!
+          if (task.phase === HARNESS_PHASES.VERIFY && targetPhase === HARNESS_PHASES.APPROVAL_GATE) {
+            const latestRun = await KruschStateManager.getLatestVerificationRun(this.taskId, client);
 
-          if (!latestRun) {
-            throw new Error(
-              'Invariant Violation: Cannot transition from VERIFY to APPROVAL_GATE without running at least one verification test.'
-            );
+            if (!latestRun) {
+              throw new Error(
+                'Invariant Violation: Cannot transition from VERIFY to APPROVAL_GATE without running at least one verification test.'
+              );
+            }
+
+            if (!latestRun.passed || latestRun.exit_code !== 0) {
+              throw new Error(
+                `Invariant Violation: Cannot transition to APPROVAL_GATE while ground-truth verification is failing (Exit Code: ${latestRun.exit_code}).`
+              );
+            }
           }
 
-          if (!latestRun.passed || latestRun.exit_code !== 0) {
-            throw new Error(
-              `Invariant Violation: Cannot transition to APPROVAL_GATE while ground-truth verification is failing (Exit Code: ${latestRun.exit_code}).`
-            );
+          // INVARIANT GUARD 2: PLAN -> COMMITTED
+          // Permitted ONLY for read-only / plan-only tasks.
+          // Strictly BLOCKED if any staged diffs exist in PostgreSQL!
+          if (task.phase === HARNESS_PHASES.PLAN && targetPhase === HARNESS_PHASES.COMMITTED) {
+            const hasStaged = await KruschStateManager.hasAnyStagedDiffs(this.taskId, client);
+            if (hasStaged) {
+              throw new Error(
+                'Invariant Violation: Cannot shortcut from PLAN to COMMITTED while staged diffs exist. Staged modifications must go through IMPLEMENT -> VERIFY -> APPROVAL_GATE.'
+              );
+            }
+          }
+
+          // INVARIANT GUARD 3: APPROVAL_GATE -> COMMITTED
+          // All staged diffs must be applied before committing.
+          if (task.phase === HARNESS_PHASES.APPROVAL_GATE && targetPhase === HARNESS_PHASES.COMMITTED) {
+            const hasPending = await KruschStateManager.hasUnappliedStagedDiffs(this.taskId, client);
+            if (hasPending) {
+              throw new Error(
+                'Invariant Violation: Cannot transition to COMMITTED while unapplied staged diffs remain PENDING.'
+              );
+            }
+          }
+        },
+        metadata
+      );
+    } catch (err) {
+      if (targetPhase === HARNESS_PHASES.ABORTED) {
+        const msg = String(err?.message || '');
+        if (/ABORTED|INVALID_TASK_STATE|cannot transition|invalid.*transition/i.test(msg)) {
+          await this.syncPhase();
+          if (this._cachedPhase === HARNESS_PHASES.ABORTED) {
+            return { from: HARNESS_PHASES.ABORTED, to: HARNESS_PHASES.ABORTED, idempotent: true };
           }
         }
-
-        // INVARIANT GUARD 2: PLAN -> COMMITTED
-        // Permitted ONLY for read-only / plan-only tasks.
-        // Strictly BLOCKED if any staged diffs exist in PostgreSQL!
-        if (task.phase === HARNESS_PHASES.PLAN && targetPhase === HARNESS_PHASES.COMMITTED) {
-          const hasStaged = await KruschStateManager.hasAnyStagedDiffs(this.taskId, client);
-          if (hasStaged) {
-            throw new Error(
-              'Invariant Violation: Cannot shortcut from PLAN to COMMITTED while staged diffs exist. Staged modifications must go through IMPLEMENT -> VERIFY -> APPROVAL_GATE.'
-            );
-          }
-        }
-
-        // INVARIANT GUARD 3: APPROVAL_GATE -> COMMITTED
-        // All staged diffs must be applied before committing.
-        if (task.phase === HARNESS_PHASES.APPROVAL_GATE && targetPhase === HARNESS_PHASES.COMMITTED) {
-          const hasPending = await KruschStateManager.hasUnappliedStagedDiffs(this.taskId, client);
-          if (hasPending) {
-            throw new Error(
-              'Invariant Violation: Cannot transition to COMMITTED while unapplied staged diffs remain PENDING.'
-            );
-          }
-        }
-      },
-      metadata
-    );
+      }
+      throw err;
+    }
 
     this._cachedPhase = targetPhase;
-    return { from: result.from, to: result.to };
+    return {
+      from: result.from,
+      to: result.to,
+      ...(result.idempotent ? { idempotent: true } : {})
+    };
   }
 }

@@ -463,6 +463,17 @@ export class ApiToBrowserFallbackAgent {
         };
       }
 
+      if (typeof response.body?.cancel === 'function') {
+        try {
+          Promise.resolve(response.body.cancel()).catch(() => {});
+        } catch (_cancelErr) {
+          // Ignore synchronous cancel errors on unused fallback response body
+        }
+      }
+      if (!controller.signal.aborted) {
+        controller.abort(new DOMException(`Fallback triggered by HTTP ${response.status}`, 'AbortError'));
+      }
+
       attempts.push({
         channel: 'rest_api',
         url: apiRequest.url,

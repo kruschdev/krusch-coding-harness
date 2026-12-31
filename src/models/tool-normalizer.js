@@ -67,11 +67,20 @@ export class KruschToolNormalizer {
       };
     });
 
+    const finishReason = choice?.finish_reason;
+    if (
+      String(finishReason || '').toLowerCase() === 'content_filter' &&
+      !String(text).trim() &&
+      toolCalls.length === 0
+    ) {
+      throw new Error('OpenAI provider error: response blocked by content_filter');
+    }
+
     return {
       text,
       toolCalls,
       usage: data.usage || {},
-      finishReason: choice?.finish_reason
+      finishReason
     };
   }
 
@@ -170,6 +179,23 @@ export class KruschToolNormalizer {
     const thoughtsTokens = meta.thoughtsTokenCount || 0;
     const cachedTokens = meta.cachedContentTokenCount || 0;
 
+    const finishReason = candidate?.finishReason || 'STOP';
+    const normalizedFinishReason = String(finishReason).toUpperCase();
+    const blockedGeminiFinishReasons = new Set([
+      'SAFETY',
+      'RECITATION',
+      'PROHIBITED_CONTENT',
+      'BLOCKLIST',
+      'SPII'
+    ]);
+    if (
+      blockedGeminiFinishReasons.has(normalizedFinishReason) &&
+      !String(text).trim() &&
+      toolCalls.length === 0
+    ) {
+      throw new Error(`Gemini provider error: response blocked (${normalizedFinishReason})`);
+    }
+
     return {
       text,
       thought,
@@ -182,7 +208,7 @@ export class KruschToolNormalizer {
         cached_tokens: cachedTokens,
         total_tokens: meta.totalTokenCount || promptTokens + candidatesTokens + thoughtsTokens
       },
-      finishReason: candidate?.finishReason || 'STOP'
+      finishReason
     };
   }
 
@@ -216,6 +242,13 @@ export class KruschToolNormalizer {
         args: parsedArgs
       };
     });
+
+    if (
+      data.done === true &&
+      (!data.message || (!String(text).trim() && toolCalls.length === 0))
+    ) {
+      throw new Error('Ollama provider error: response completed with empty message, content, and tool_calls');
+    }
 
     return {
       text,

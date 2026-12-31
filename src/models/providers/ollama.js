@@ -7,10 +7,11 @@ export class OllamaAdapter extends BaseModelAdapter {
     this.host = options.host || process.env.OLLAMA_HOST || 'http://localhost:11434';
   }
 
-  async execute({ modelId, messages, tools = [], temperature = 0.2, signal }) {
-    const startTime = Date.now();
-    const cleanModel = String(modelId || '').replace(/^ollama\//i, '');
-    const formattedMessages = messages.map((m) => {
+  static buildPayload(messages = [], tools = [], options = {}) {
+    const modelId = options.modelId || options.model || '';
+    const temperature = options.temperature ?? 0.2;
+    const cleanModel = String(modelId).replace(/^ollama\//i, '');
+    const formattedMessages = (Array.isArray(messages) ? messages : []).map((m) => {
       const msg = {
         role: m.role,
         content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '')
@@ -57,9 +58,19 @@ export class OllamaAdapter extends BaseModelAdapter {
       }
     };
 
-    if (tools.length > 0) {
+    if (Array.isArray(tools) && tools.length > 0) {
       payload.tools = KruschToolNormalizer.toOpenAISchema(tools);
     }
+
+    return payload;
+  }
+
+  async execute({ modelId, messages, tools = [], temperature = 0.2, signal }) {
+    const startTime = Date.now();
+    const payload = OllamaAdapter.buildPayload(messages, tools, {
+      modelId,
+      temperature
+    });
 
     const res = await fetch(`${this.host}/api/chat`, {
       method: 'POST',

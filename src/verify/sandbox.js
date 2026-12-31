@@ -240,9 +240,10 @@ export class KruschSandbox {
       });
     }
 
+    const isExplicitlyUnsandboxed = options.sandbox === false && options.nodePermission !== true;
     if (
       options.nodePermission === true ||
-      (forceProcess && /^node\s+(?!--(?:experimental-)?permission\b)/i.test(command.trim()) && options.nodePermission !== false)
+      (!isExplicitlyUnsandboxed && forceProcess && /^node\s+(?!--(?:experimental-)?permission\b)/i.test(command.trim()) && options.nodePermission !== false)
     ) {
       const parsedTokens = [];
       const tokRe = /"([^"]*)"|'([^']*)'|(\S+)/g;

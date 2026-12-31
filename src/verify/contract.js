@@ -127,6 +127,7 @@ export class KruschVerificationContract {
       if (!cap.allowed) {
         const errMessage = `Capability Violation: ${cap.reason}`;
         return {
+          status: 'BLOCKED',
           command: effectiveCommand,
           exitCode: 126,
           stdout: '',
@@ -149,6 +150,7 @@ export class KruschVerificationContract {
     if (!capability.allowed) {
       const errMessage = `Capability Violation: ${capability.reason}`;
       return {
+        status: 'BLOCKED',
         command: effectiveCommand,
         exitCode: 126,
         stdout: '',
@@ -180,18 +182,25 @@ export class KruschVerificationContract {
         excludeDirs: ['.git', '.krusch', 'node_modules', 'dist', 'build']
       });
 
-      // Overlay symlink for node_modules if present to avoid reinstall
-      const srcNodeModules = path.join(projectPath, 'node_modules');
-      const dstNodeModules = path.join(sandboxDir, 'node_modules');
-      if (fs.existsSync(srcNodeModules) && !fs.existsSync(dstNodeModules)) {
-        try {
-          fs.symlinkSync(srcNodeModules, dstNodeModules, 'junction');
-        } catch (_) {
-          // Fallback if symlink fails
-        }
-      }
+      const realSandboxDir = fs.realpathSync(sandboxDir);
+      const makeContractReject = (errMessage) => ({
+        status: 'BLOCKED',
+        command: effectiveCommand,
+        exitCode: 126,
+        stdout: '',
+        stderr: errMessage,
+        passed: false,
+        durationMs: 0,
+        sandboxType: 'rejected',
+        sandboxConfig: {},
+        envSnapshot: {},
+        fileManifest: [],
+        replayToken: null,
+        extractedErrors: [{ type: 'ContractViolation', message: errMessage }],
+        stagedTreeExecuted: true
+      });
 
-      // Overlay staged diff contents inside sandbox with containment check
+      // Overlay staged diff contents inside sandbox with lexical, node_modules, and realpath containment checks
       for (const diff of stagedDiffs) {
         const filePath = diff.file_path || diff.filePath;
         const stagedContent = diff.staged_content !== undefined
@@ -200,26 +209,59 @@ export class KruschVerificationContract {
         if (filePath && stagedContent !== undefined && stagedContent !== null) {
           const destPath = path.resolve(sandboxDir, filePath);
           const relDest = path.relative(sandboxDir, destPath);
-          if (!relDest || relDest === '.' || relDest.startsWith('..') || path.isAbsolute(relDest)) {
-            const errMessage = `Verification Contract Violation: Staged path '${filePath}' escapes sandbox directory.`;
-            return {
-              command: effectiveCommand,
-              exitCode: 126,
-              stdout: '',
-              stderr: errMessage,
-              passed: false,
-              durationMs: 0,
-              sandboxType: 'rejected',
-              sandboxConfig: {},
-              envSnapshot: {},
-              fileManifest: [],
-              replayToken: null,
-              extractedErrors: [{ type: 'ContractViolation', message: errMessage }],
-              stagedTreeExecuted: true
-            };
+          if (
+            !relDest ||
+            relDest === '.' ||
+            relDest === '..' ||
+            relDest.startsWith(`..${path.sep}`) ||
+            path.isAbsolute(relDest)
+          ) {
+            return makeContractReject(`Verification Contract Violation: Staged path '${filePath}' escapes sandbox directory.`);
           }
+          if (relDest === 'node_modules' || relDest.startsWith(`node_modules${path.sep}`)) {
+            return makeContractReject(`Verification Contract Violation: Staged path '${filePath}' targets restricted directory 'node_modules'.`);
+          }
+
+          // Verify deepest existing ancestor's canonical path stays inside sandboxDir before mkdir/write
+          let ancestor = destPath;
+          while (true) {
+            try {
+              fs.lstatSync(ancestor);
+              break;
+            } catch (err) {
+              if (err && err.code === 'ENOENT') {
+                const parent = path.dirname(ancestor);
+                if (parent === ancestor) break;
+                ancestor = parent;
+                continue;
+              }
+              throw err;
+            }
+          }
+          let realAncestor;
+          try {
+            realAncestor = fs.realpathSync(ancestor);
+          } catch (_err) {
+            return makeContractReject(`Verification Contract Violation: Staged path '${filePath}' traverses an unresolvable symlink.`);
+          }
+          const relReal = path.relative(realSandboxDir, realAncestor);
+          if (relReal === '..' || relReal.startsWith(`..${path.sep}`) || path.isAbsolute(relReal)) {
+            return makeContractReject(`Verification Contract Violation: Staged path '${filePath}' escapes sandbox directory via symlink.`);
+          }
+
           fs.mkdirSync(path.dirname(destPath), { recursive: true });
           fs.writeFileSync(destPath, stagedContent, 'utf-8');
+        }
+      }
+
+      // Overlay symlink for node_modules AFTER stagedDiffs overlay loop to avoid reinstall or symlink write escapes
+      const srcNodeModules = path.join(projectPath, 'node_modules');
+      const dstNodeModules = path.join(sandboxDir, 'node_modules');
+      if (fs.existsSync(srcNodeModules) && !fs.existsSync(dstNodeModules)) {
+        try {
+          fs.symlinkSync(srcNodeModules, dstNodeModules, 'junction');
+        } catch (_) {
+          // Fallback if symlink fails
         }
       }
 
@@ -232,6 +274,9 @@ export class KruschVerificationContract {
         options: {
           ...capOptions,
           forceProcess: isSandboxDisabled,
+          nodePermission: isSandboxDisabled && options.nodePermission !== true
+            ? false
+            : options.nodePermission,
           timeoutMs
         }
       });
