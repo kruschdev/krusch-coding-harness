@@ -745,12 +745,18 @@ export class AsyncHitlSlackGate {
           typeof onResume === 'function';
 
         if (canResumeApproved) {
+          const localClaimId = this._inFlightResumes.get(gateId) || null;
           const isPersistedInProgress = gate.resumeStatus === 'IN_PROGRESS';
           const isClaimStale = isPersistedInProgress && this._isResumeClaimStale(gate, nowMs);
-          if (
-            (isPersistedInProgress && !isClaimStale) ||
-            (this._inFlightResumes.has(gateId) && !isClaimStale)
-          ) {
+          const localMatchesPersisted =
+            localClaimId !== null &&
+            isPersistedInProgress &&
+            Boolean(gate.resumeClaimId) &&
+            localClaimId === gate.resumeClaimId;
+          if (localClaimId !== null && !localMatchesPersisted) {
+            this._inFlightResumes.delete(gateId);
+          }
+          if ((isPersistedInProgress && !isClaimStale) || (localMatchesPersisted && !isClaimStale)) {
             return {
               earlyReturn: {
                 ok: false,

@@ -133,7 +133,15 @@ export function deobfuscateCommand(command, depth = 0) {
   out = out.replace(/\$\(\s*\)/g, '');
   out = out.replace(/``/g, '');
 
-  // 4. Strip empty quotes and unquote non-whitespace quote segments (`r'm' -"r"f "/"` -> `rm -rf /`)
+  // 4. Preserve standalone empty quoted tokens (`""` / `''`) so value-flag skipping
+  // (e.g., `sudo -D "" rm -rf /`, `env -u "" rm -rf /`) cannot swallow the following command.
+  let emptyTokenSentinel = '__KRUSCH_EMPTY_TOK__';
+  while (out.includes(emptyTokenSentinel)) {
+    emptyTokenSentinel += '_';
+  }
+  out = out.replace(/(?<=^|[\s;|&()])(?:""|'')+(?=$|[\s;|&()])/g, emptyTokenSentinel);
+
+  // Strip intra-word empty quotes and unquote non-whitespace quote segments (`r'm' -"r"f "/"` -> `rm -rf /`)
   // Preserves spaces inside quoted multi-word strings (`sh -c "rm -rf /"`, `"my folder /"`).
   let prev;
   do {
@@ -170,7 +178,8 @@ export function deobfuscateCommand(command, depth = 0) {
     out = out.replace(shellDashC, (_, _quote, innerCmd) => deobfuscateCommand(innerCmd, depth + 1));
   }
 
-  // 8. Normalize horizontal whitespace
+  // 8. Restore standalone empty quoted tokens and normalize horizontal whitespace
+  out = out.replaceAll(emptyTokenSentinel, '""');
   out = out.replace(/\r/g, ' ').replace(/[ \t]+/g, ' ').trim();
 
   return out;
@@ -215,7 +224,7 @@ const SUDO_VALUE_FLAGS = new Set([
 ]);
 
 const ENV_VALUE_FLAGS = new Set([
-  '-u', '--unset', '-C', '--chdir', '-S', '--split-string', '-a', '--argv0'
+  '-u', '--unset', '-C', '--chdir', '-a', '--argv0'
 ]);
 
 /**
@@ -224,9 +233,10 @@ const ENV_VALUE_FLAGS = new Set([
  * and leaves `git reset --hard` untouched for `REQUIRE_APPROVAL`.
  *
  * @param {string} normalizedInput
+ * @param {number} [depth=0]
  * @returns {boolean}
  */
-function matchesRootOrHomeWipe(normalizedInput) {
+function matchesRootOrHomeWipe(normalizedInput, depth = 0) {
   if (!normalizedInput) return false;
 
   if (/\bfind\s+\/\s+(?:[^\n;|&]*\s+)?-delete\b/.test(normalizedInput)) {
@@ -250,6 +260,7 @@ function matchesRootOrHomeWipe(normalizedInput) {
       if (tok === 'sudo' || tok === 'env' || tok === 'command' || tok === 'nohup') {
         const isSudo = tok === 'sudo';
         const isEnv = tok === 'env';
+        let handledByEnvSplit = false;
         idx++;
         while (idx < rawTokens.length && rawTokens[idx].startsWith('-')) {
           const flag = rawTokens[idx];
@@ -257,9 +268,63 @@ function matchesRootOrHomeWipe(normalizedInput) {
           if (flag === '--') {
             break;
           }
+          if (isEnv) {
+            let splitPayload = null;
+            if (flag === '-S' || flag === '--split-string') {
+              splitPayload = idx < rawTokens.length ? rawTokens[idx++] : '';
+            } else if (flag.startsWith('--split-string=')) {
+              splitPayload = flag.slice('--split-string='.length);
+            } else if (/^-[iv0]*S/.test(flag)) {
+              const sPos = flag.indexOf('S');
+              if (sPos < flag.length - 1) {
+                splitPayload = flag.slice(sPos + 1);
+              } else {
+                splitPayload = idx < rawTokens.length ? rawTokens[idx++] : '';
+              }
+            }
+            if (splitPayload !== null) {
+              if (depth >= 5) {
+                return true;
+              }
+              let unquotedPayload = splitPayload;
+              if (
+                unquotedPayload.length >= 2 &&
+                ((unquotedPayload.startsWith('"') && unquotedPayload.endsWith('"')) ||
+                  (unquotedPayload.startsWith("'") && unquotedPayload.endsWith("'")))
+              ) {
+                unquotedPayload = unquotedPayload.slice(1, -1);
+              }
+              const unquotedTrimmed = unquotedPayload.trim();
+              const remainingTokens = rawTokens.slice(idx);
+              const rebuiltParts = [];
+              if (
+                unquotedTrimmed.startsWith('-') ||
+                (!unquotedTrimmed && remainingTokens[0]?.startsWith('-'))
+              ) {
+                rebuiltParts.push('env');
+              }
+              if (unquotedTrimmed) {
+                rebuiltParts.push(unquotedTrimmed);
+              }
+              rebuiltParts.push(...remainingTokens);
+              const innerCmd = rebuiltParts.join(' ').trim();
+              if (
+                innerCmd &&
+                matchesRootOrHomeWipe(deobfuscateCommand(innerCmd, depth + 1), depth + 1)
+              ) {
+                return true;
+              }
+              handledByEnvSplit = true;
+              break;
+            }
+          }
           if (((isSudo && SUDO_VALUE_FLAGS.has(flag)) || (isEnv && ENV_VALUE_FLAGS.has(flag))) && idx < rawTokens.length) {
             idx++;
           }
+        }
+        if (handledByEnvSplit) {
+          idx = rawTokens.length;
+          break;
         }
         continue;
       }

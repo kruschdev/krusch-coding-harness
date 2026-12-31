@@ -221,10 +221,12 @@ export class CostKillSwitchMiddleware {
     projectedCompletionTokens = 2048,
     cachedPromptTokens = 0,
     turnMode = 'write',
-    fallbackMaxContextTokens = this.fallbackMaxContextTokens
+    fallbackMaxContextTokens = this.fallbackMaxContextTokens,
+    countLoopDepth = true
   } = {}) {
     const ledger = this._ensureLedger(taskId);
-    const nextDepth = ledger.loopDepth + 1;
+    const shouldCountLoopDepth = countLoopDepth !== false;
+    const nextDepth = shouldCountLoopDepth ? ledger.loopDepth + 1 : ledger.loopDepth;
     const spentUsd = Number(ledger.spentUsd.toFixed(6));
     const reservedUsd = Number(ledger.reservedUsd.toFixed(6));
     const committedUsd = Number((spentUsd + reservedUsd).toFixed(6));
@@ -237,8 +239,13 @@ export class CostKillSwitchMiddleware {
     const projectedTotalTokens =
       Math.max(0, Number(promptTokens) || 0) + Math.max(0, Number(projectedCompletionTokens) || 0);
 
-    if (nextDepth > this.maxLoopDepth) {
-      const reason = `Loop depth ${nextDepth} exceeds maxLoopDepth (${this.maxLoopDepth}).`;
+    if (
+      shouldCountLoopDepth
+        ? nextDepth > this.maxLoopDepth
+        : ledger.loopDepth >= this.maxLoopDepth
+    ) {
+      const attemptedDepth = ledger.loopDepth + 1;
+      const reason = `Loop depth ${attemptedDepth} exceeds maxLoopDepth (${this.maxLoopDepth}).`;
       return {
         ok: false,
         tool: 'krusch_cost_killswitch',
@@ -249,7 +256,7 @@ export class CostKillSwitchMiddleware {
           effectiveModel: null,
           originalModel: modelId,
           turnMode: normalizedTurnMode,
-          loopDepth: nextDepth,
+          loopDepth: attemptedDepth,
           spentUsd,
           projectedTurnUsd: 0,
           projectedTotalUsd: spentUsd,
@@ -424,7 +431,9 @@ export class CostKillSwitchMiddleware {
     return {
       ok: true,
       tool: 'krusch_cost_killswitch',
-      summary: `Turn ${nextDepth} approved on ${modelId} (projected $${projectedTurnUsd.toFixed(6)}).`,
+      summary: shouldCountLoopDepth
+        ? `Turn ${nextDepth} approved on ${modelId} (projected $${projectedTurnUsd.toFixed(6)}).`
+        : `Preflight approved on ${modelId} (projected $${projectedTurnUsd.toFixed(6)}).`,
       data: {
         allowed: true,
         status: 'PROCEED',

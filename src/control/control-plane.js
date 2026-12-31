@@ -554,6 +554,7 @@ export function startBridgeServer(options = {}) {
   const urlHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
   const shutdownTimeoutMs = Math.max(50, Number(options.shutdownTimeoutMs ?? 5000));
   const activeBridgeTasks = new Set();
+  let shuttingDown = false;
   const hitlGate =
     options.hitlGate ||
     new AsyncHitlSlackGate({
@@ -806,19 +807,35 @@ export function startBridgeServer(options = {}) {
       }
 
       if (url.pathname === '/api/harness/run' && req.method === 'POST') {
+        if (shuttingDown) {
+          res.writeHead(503, { 'Content-Type': 'application/json', Connection: 'close' });
+          res.end(
+            JSON.stringify({ error: 'Service Unavailable: bridge server is shutting down.' }),
+          );
+          return;
+        }
         const body = await readBody();
+        if (shuttingDown) {
+          res.writeHead(503, { 'Content-Type': 'application/json', Connection: 'close' });
+          res.end(
+            JSON.stringify({ error: 'Service Unavailable: bridge server is shutting down.' }),
+          );
+          return;
+        }
         const goal = (body.goal || body.prompt || '').trim();
         const projectPath = path.resolve(body.projectPath || process.cwd());
         const taskId = `task_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
         const autoApprove = Boolean(body.autoApprove);
         const useMock = Boolean(body.useMock);
         const pinnedModel = body.modelOverride || null;
-        const router = new KruschCascadeRouter();
-        const initialRoute = router.route(goal, {
-          pinnedModel,
-          priorFailureCount: 0,
-        });
-        const targetModel = pinnedModel || initialRoute.modelId;
+        const targetModel =
+          pinnedModel ||
+          (useMock
+            ? 'mock/deterministic'
+            : new KruschCascadeRouter().route(goal, {
+                pinnedModel,
+                priorFailureCount: 0,
+              }).modelId);
 
         const costCheck = costGuard.evaluatePreTurn({
           taskId,
@@ -829,6 +846,7 @@ export function startBridgeServer(options = {}) {
             2048,
           ),
           turnMode: 'write',
+          countLoopDepth: false,
         });
         if (!costCheck.ok) {
           res.writeHead(402, { 'Content-Type': 'application/json' });
@@ -1138,7 +1156,6 @@ export function startBridgeServer(options = {}) {
     }
   });
 
-  let shuttingDown = false;
   const cleanup = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
@@ -1183,7 +1200,13 @@ export function startBridgeServer(options = {}) {
   };
   process.on('SIGINT', cleanup);
   process.on('SIGTERM', cleanup);
+  const origClose = server.close.bind(server);
+  server.close = (...args) => {
+    shuttingDown = true;
+    return origClose(...args);
+  };
   server.once('close', () => {
+    shuttingDown = true;
     process.removeListener('SIGINT', cleanup);
     process.removeListener('SIGTERM', cleanup);
   });
@@ -1315,6 +1338,13 @@ export async function runHeadlessCi(projectPathArg, options = {}) {
       stagedDiffRecords,
       { command: contract?.command },
     );
+
+    if (verifResult?.status === 'BLOCKED' || verifResult?.sandboxType === 'rejected') {
+      const reason =
+        String(verifResult?.stderr || verifResult?.stdout || '').trim() ||
+        'Verification command rejected before execution.';
+      throw new Error(`CI verification BLOCKED: ${reason}`);
+    }
 
     await KruschStateManager.recordVerificationRun(taskId, {
       command: verifResult.command,

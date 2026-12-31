@@ -364,6 +364,8 @@ test('R02-L3 #5 [P1]: POST /api/harness/apply checks PENDING, APPLYING, and REJE
     return {};
   };
 
+  const savedBridgeToken = process.env.KRUSCH_BRIDGE_TOKEN;
+  delete process.env.KRUSCH_BRIDGE_TOKEN;
   const server = startBridgeServer({ port: 0, host: '127.0.0.1' });
   await new Promise((r) => server.once('listening', r));
   const { port } = server.address();
@@ -401,6 +403,11 @@ test('R02-L3 #5 [P1]: POST /api/harness/apply checks PENDING, APPLYING, and REJE
     assert.equal(updatedPhase, 'COMMITTED');
   } finally {
     await new Promise((r) => server.close(r));
+    if (savedBridgeToken === undefined) {
+      delete process.env.KRUSCH_BRIDGE_TOKEN;
+    } else {
+      process.env.KRUSCH_BRIDGE_TOKEN = savedBridgeToken;
+    }
     KruschStateManager.getTask = origGetTask;
     KruschStateManager.applyDiffBatch = origApplyBatch;
     KruschStateManager.getStagedDiffs = origGetStaged;
@@ -514,6 +521,8 @@ test('R02-L3 #7 & #9 [P1]: POST /api/harness/run strictly parses tokens, routes 
     return { status: 'COMMITTED' };
   };
 
+  const savedBridgeToken = process.env.KRUSCH_BRIDGE_TOKEN;
+  delete process.env.KRUSCH_BRIDGE_TOKEN;
   const server = startBridgeServer({ port: 0, host: '127.0.0.1', costGuard: spyCostGuard });
   await new Promise((r) => server.once('listening', r));
   const { port } = server.address();
@@ -562,6 +571,11 @@ test('R02-L3 #7 & #9 [P1]: POST /api/harness/run strictly parses tokens, routes 
     assert.match(diffData.diffs[0].patch, /new file mode 100644\n--- \/dev\/null\n/);
   } finally {
     await new Promise((r) => server.close(r));
+    if (savedBridgeToken === undefined) {
+      delete process.env.KRUSCH_BRIDGE_TOKEN;
+    } else {
+      process.env.KRUSCH_BRIDGE_TOKEN = savedBridgeToken;
+    }
     KruschStateManager.createTask = origCreateTask;
     KruschStateManager.getTask = origGetTask;
     KruschStateMachine.prototype.runTask = origRunTask;
