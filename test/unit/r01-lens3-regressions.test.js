@@ -455,6 +455,9 @@ test('R01-L3 #8: runHeadlessCi canonicalizes paths, checks write root boundaries
   const origRecordVerif = KruschStateManager.recordVerificationRun;
   const origApplyBatch = KruschStateManager.applyDiffBatch;
   const origAbortTask = KruschStateManager.abortTask;
+  // Silence UTF-8 banner console.log output to avoid Node 20 node:test #proccessRawBuffer stdout-multiplexing crash
+  const origLog = console.log;
+  console.log = () => {};
 
   try {
     fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
@@ -533,6 +536,7 @@ test('R01-L3 #8: runHeadlessCi canonicalizes paths, checks write root boundaries
     KruschStateManager.recordVerificationRun = origRecordVerif;
     KruschStateManager.applyDiffBatch = origApplyBatch;
     KruschStateManager.abortTask = origAbortTask;
+    console.log = origLog;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
@@ -546,9 +550,15 @@ test('R01-L3 #9a & #9d: routePipeline provider parity and runVerifyModels uses r
     assert.equal(res.recommendedProvider, 'openrouter');
   }
 
-  const verifyRes = await runVerifyModels();
-  assert.match(verifyRes.sha256, /^[0-9a-f]{64}$/);
-  assert.ok(verifyRes.length > 0);
+  const origLog = console.log;
+  console.log = () => {};
+  try {
+    const verifyRes = await runVerifyModels();
+    assert.match(verifyRes.sha256, /^[0-9a-f]{64}$/);
+    assert.ok(verifyRes.length > 0);
+  } finally {
+    console.log = origLog;
+  }
 });
 
 test('R01-L3 #11 & #12: policy-floor sudo options, // & /home targets, rm/unlink/shred, stateless regex; policy refuses shell control chars', () => {

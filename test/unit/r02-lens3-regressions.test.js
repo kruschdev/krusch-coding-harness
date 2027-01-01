@@ -267,6 +267,10 @@ test('R02-L3 #4, #13, #14 [P1]: runHeadlessCi preserves applied tasks on post-ap
   const origRecordVerif = KruschStateManager.recordVerificationRun;
   const origApplyBatch = KruschStateManager.applyDiffBatch;
   const origAbortTask = KruschStateManager.abortTask;
+  // Silence UTF-8 banner console.log output to avoid Node 20 node:test #proccessRawBuffer stdout-multiplexing crash
+  const origLog = console.log;
+  const logs = [];
+  console.log = (...args) => logs.push(args.join(' '));
 
   try {
     fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
@@ -324,18 +328,13 @@ test('R02-L3 #4, #13, #14 [P1]: runHeadlessCi preserves applied tasks on post-ap
     // NOOP result handling
     KruschStateManager.updateTask = async () => ({});
     KruschStateManager.applyDiffBatch = async () => ({ status: 'NOOP', appliedCount: 0 });
-    const logs = [];
-    const origLog = console.log;
-    console.log = (...args) => logs.push(args.join(' '));
-    try {
-      const noopRes = await runHeadlessCi(tmpDir, {});
-      assert.equal(noopRes.journalId, null);
-      assert.equal(noopRes.appliedCount, 0);
-      assert.equal(logs.some((l) => l.includes('#undefined')), false, 'Must not log Journal #undefined');
-    } finally {
-      console.log = origLog;
-    }
+    logs.length = 0;
+    const noopRes = await runHeadlessCi(tmpDir, {});
+    assert.equal(noopRes.journalId, null);
+    assert.equal(noopRes.appliedCount, 0);
+    assert.equal(logs.some((l) => l.includes('#undefined')), false, 'Must not log Journal #undefined');
   } finally {
+    console.log = origLog;
     KruschVerificationContract.loadContract = origLoadContract;
     KruschVerificationContract.runInStagedTree = origRunInStaged;
     KruschStateManager.createTask = origCreateTask;
@@ -588,6 +587,7 @@ test('R02-L3 #8 & #10 [P1]: routePipeline shares ModelRegistry.resolveProviderFo
 
   const origOr = OpenRouterAdapter.buildPayload;
   const origOl = OllamaAdapter.buildPayload;
+  const origLog = console.log;
   let orCalled = 0;
   let olCalled = 0;
   OpenRouterAdapter.buildPayload = function (...args) {
@@ -598,12 +598,14 @@ test('R02-L3 #8 & #10 [P1]: routePipeline shares ModelRegistry.resolveProviderFo
     olCalled += 1;
     return origOl.apply(this, args);
   };
+  console.log = () => {};
   try {
     const out = await runVerifyModels();
     assert.equal(orCalled, 1, 'runVerifyModels must call OpenRouterAdapter.buildPayload');
     assert.equal(olCalled, 1, 'runVerifyModels must call OllamaAdapter.buildPayload');
     assert.match(out.sha256, /^[0-9a-f]{64}$/);
   } finally {
+    console.log = origLog;
     OpenRouterAdapter.buildPayload = origOr;
     OllamaAdapter.buildPayload = origOl;
   }

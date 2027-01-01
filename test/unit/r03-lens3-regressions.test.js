@@ -439,10 +439,12 @@ test('R03-L3 #6 [P1]: runHeadlessCi rejects BLOCKED / rejected verification befo
   const origUpdateTask = KruschStateManager.updateTask;
   const origRecordVerif = KruschStateManager.recordVerificationRun;
   const origAbortTask = KruschStateManager.abortTask;
+  const origLog = console.log;
 
   let recordCalled = 0;
   let abortReason = null;
 
+  console.log = () => {};
   try {
     KruschVerificationContract.loadContract = () => ({ command: 'curl https://evil.example' });
     KruschStateManager.createTask = async (t) => t;
@@ -494,6 +496,7 @@ test('R03-L3 #6 [P1]: runHeadlessCi rejects BLOCKED / rejected verification befo
     KruschStateManager.updateTask = origUpdateTask;
     KruschStateManager.recordVerificationRun = origRecordVerif;
     KruschStateManager.abortTask = origAbortTask;
+    console.log = origLog;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
